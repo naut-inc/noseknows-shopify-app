@@ -1,0 +1,56 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Vercel Postgres (本番) / SQLiteからPostgreSQLに移行済み
+// ローカル開発: DATABASE_URL="postgresql://localhost:5432/noseknows_dev"
+// 本番: Vercel Postgres の接続文字列が自動設定される
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Session {
+  id            String    @id
+  shop          String
+  state         String
+  isOnline      Boolean   @default(false)
+  scope         String?
+  expires       DateTime?
+  accessToken   String
+  userId        BigInt?
+  firstName     String?
+  lastName      String?
+  email         String?
+  accountOwner  Boolean   @default(false)
+  locale        String?
+  collaborator  Boolean?  @default(false)
+  emailVerified Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+model LotteryApply {
+  id                String   @id @default(cuid())
+  shopifyCustomerId String
+  email             String
+  dropId            String
+  status            String   @default("pending")
+  appliedAt         DateTime @default(now())
+
+  @@unique([email, dropId])
+  @@index([shopifyCustomerId])
+  @@index([dropId, status])
+}
+
+model RateLimit {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  count       Int      @default(1)
+  windowStart DateTime @default(now())
+
+  @@index([windowStart])
+}
