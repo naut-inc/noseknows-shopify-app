@@ -1,0 +1,305 @@
+/**
+ * Unit tests for the NOSE KNOWS winner notification system (Epic 4).
+ *
+ * Covers:
+ * - sendWinnerNotifications: notification dispatch based on customer state
+ * - sendAccountInviteEmail: GraphQL mutation call
+ * - NotificationLog DB recording
+ * - Mixed state scenarios
+ */
+
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+  sendWinnerNotifications,
+  sendAccountInviteEmail,
+  type WinnerForNotification,
+} from "../../app/lib/winner-notification.server";
+
+// ---------------------------------------------------------------------------
+// Mock helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a mock AdminGraphQL that resolves with the given response.
+ */
+function mockAdmin(
+  responseOverride?: Record<string, unknown>,
+): { graphql: ReturnType<typeof vi.fn> } {
+  const defaultResponse = {
+    data: {
+      customerSendAccountInviteEmail: {
+        customer: { id: "gid://shopify/Customer/1001" },
+        userErrors: [],
+      },
+    },
+  };
+
+  const graphql = vi.fn().mockResolvedValue({
+    json: async () => responseOverride ?? defaultResponse,
+  });
+
+  return { graphql };
+}
+
+/**
+ * Create a mock AdminGraphQL that rejects or returns userErrors.
+ */
+function mockAdminWithErrors(
+  userErrors: Array<{ field: string[]; message: string }>,
+): { graphql: ReturnType<typeof vi.fn> } {
+  const graphql = vi.fn().mockResolvedValue({
+    json: async () => ({
+      data: {
+        customerSendAccountInviteEmail: {
+          customer: null,
+          userErrors,
+        },
+      },
+    }),
+  });
+
+  return { graphql };
+}
+
+/**
+ * Create a mock PrismaClient with notificationLog.create tracking.
+ */
+function mockDb(): {
+  notificationLog: { create: ReturnType<typeof vi.fn> };
+} {
+  return {
+    notificationLog: {
+      create: vi.fn().mockResolvedValue({ id: "mock-log-id" }),
+    },
+  };
+}
+
+/**
+ * Create a WinnerForNotification object for testing.
+ */
+function makeWinner(
+  overrides: Partial<WinnerForNotification> & { idx?: number } = {},
+): WinnerForNotification {
+  const idx = overrides.idx ?? 1;
+  return {
+    shopifyCustomerId:
+      overrides.shopifyCustomerId ??
+      `gid://shopify/Customer/${1000 + idx}`,
+    email: overrides.email ?? `user${idx}@example.com`,
+    dropId: overrides.dropId ?? "gid://shopify/Product/12345",
+    drawId: overrides.drawId ?? "draw-001",
+    state: overrides.state ?? "DISABLED",
+  };
+}
+
+// ===========================================================================
+// sendAccountInviteEmail
+// ===========================================================================
+
+describe("sendAccountInviteEmail", () => {
+  it("should call admin.graphql with correct mutation and variables", async () => {
+    const admin = mockAdmin();
+    await sendAccountInviteEmail(admin, "gid://shopify/Customer/1001");
+
+    expect(admin.graphql).toHaveBeenCalledTimes(1);
+    const [query, options] = admin.graphql.mock.calls[0];
+    expect(query).toContain("customerSendAccountInviteEmail");
+    expect(options.variables.customerId).toBe(
+      "gid://shopify/Customer/1001",
+    );
+    expect(options.variables.email.subject).toBe(
+      "NOSE KNOWS - Your access is ready",
+    );
+  });
+
+  it("should throw when userErrors are returned", async () => {
+    const admin = mockAdminWithErrors([
+      { field: ["customerId"], message: "Customer not found" },
+    ]);
+
+    await expect(
+      sendAccountInviteEmail(admin, "gid://shopify/Customer/9999"),
+    ).rejects.toThrow("Account invite failed: Customer not found");
+  });
+});
+
+// ===========================================================================
+// sendWinnerNotifications
+// ===========================================================================
+
+describe("sendWinnerNotifications", () => {
+  let admin: ReturnType<typeof mockAdmin>;
+  let db: ReturnType<typeof mockDb>;
+
+  beforeEach(() => {
+    admin = mockAdmin();
+    db = mockDb();
+  });
+
+  // UT-1: DISABLED顧客にinvite送信
+  it("UT-1: should send invite to DISABLED customers and count correctly", async () => {
+    const winners = [makeWinner({ idx: 1, state: "DISABLED" })];
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(0);
+    expect(admin.graphql).toHaveBeenCalledTimes(1);
+
+    // NotificationLog記録の確認
+    expect(db.notificationLog.create).toHaveBeenCalledTimes(1);
+    const logData = db.notificationLog.create.mock.calls[0][0].data;
+    expect(logData.notificationType).toBe("account_invite");
+    expect(logData.status).toBe("sent");
+    expect(logData.customerState).toBe("DISABLED");
+  });
+
+  // UT-2: ENABLED顧客がスキップされること
+  it("UT-2: should skip ENABLED customers", async () => {
+    const winners = [makeWinner({ idx: 1, state: "ENABLED" })];
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(1);
+    // GraphQL mutationは呼ばれない
+    expect(admin.graphql).not.toHaveBeenCalled();
+
+    // NotificationLogには"skipped"で記録
+    const logData = db.notificationLog.create.mock.calls[0][0].data;
+    expect(logData.notificationType).toBe("manual_required");
+    expect(logData.status).toBe("skipped");
+    expect(logData.customerState).toBe("ENABLED");
+  });
+
+  // UT-3: INVITED顧客にinvite再送されること
+  it("UT-3: should resend invite to INVITED customers", async () => {
+    const winners = [makeWinner({ idx: 1, state: "INVITED" })];
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(0);
+    expect(admin.graphql).toHaveBeenCalledTimes(1);
+
+    const logData = db.notificationLog.create.mock.calls[0][0].data;
+    expect(logData.notificationType).toBe("account_invite");
+    expect(logData.status).toBe("sent");
+    expect(logData.customerState).toBe("INVITED");
+  });
+
+  // UT-4: API失敗時にfailedカウントが増加し、NotificationLogに記録されること
+  it("UT-4: should count and log failures when API call fails", async () => {
+    const failAdmin = mockAdminWithErrors([
+      { field: ["customerId"], message: "Rate limit exceeded" },
+    ]);
+    const winners = [makeWinner({ idx: 1, state: "DISABLED" })];
+
+    const result = await sendWinnerNotifications(
+      failAdmin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.skipped).toBe(0);
+
+    const logData = db.notificationLog.create.mock.calls[0][0].data;
+    expect(logData.notificationType).toBe("account_invite");
+    expect(logData.status).toBe("failed");
+    expect(logData.errorMessage).toContain("Rate limit exceeded");
+  });
+
+  // UT-5: 混在ケース: DISABLED 3名 + ENABLED 2名
+  it("UT-5: should handle mixed states - 3 DISABLED + 2 ENABLED", async () => {
+    const winners = [
+      makeWinner({ idx: 1, state: "DISABLED" }),
+      makeWinner({ idx: 2, state: "DISABLED" }),
+      makeWinner({ idx: 3, state: "DISABLED" }),
+      makeWinner({ idx: 4, state: "ENABLED" }),
+      makeWinner({ idx: 5, state: "ENABLED" }),
+    ];
+
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(3);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(2);
+    // GraphQLはDISABLED 3名分のみ呼ばれる
+    expect(admin.graphql).toHaveBeenCalledTimes(3);
+    // 全5名分のNotificationLogが作成される
+    expect(db.notificationLog.create).toHaveBeenCalledTimes(5);
+  });
+
+  // DECLINED顧客もスキップされること
+  it("should skip DECLINED customers", async () => {
+    const winners = [makeWinner({ idx: 1, state: "DECLINED" })];
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      winners,
+    );
+
+    expect(result.sent).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(1);
+    expect(admin.graphql).not.toHaveBeenCalled();
+  });
+
+  // 空配列の場合
+  it("should return zeros for empty winners array", async () => {
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      [],
+    );
+
+    expect(result.sent).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(0);
+    expect(admin.graphql).not.toHaveBeenCalled();
+    expect(db.notificationLog.create).not.toHaveBeenCalled();
+  });
+
+  // 全フィールドがNotificationLogに正しく記録されること
+  it("should record all fields in NotificationLog correctly", async () => {
+    const winner = makeWinner({
+      idx: 1,
+      state: "DISABLED",
+      email: "test@example.com",
+      dropId: "gid://shopify/Product/99999",
+      drawId: "draw-xyz",
+    });
+
+    await sendWinnerNotifications(admin as never, db as never, [winner]);
+
+    const logData = db.notificationLog.create.mock.calls[0][0].data;
+    expect(logData).toEqual({
+      shopifyCustomerId: winner.shopifyCustomerId,
+      email: "test@example.com",
+      dropId: "gid://shopify/Product/99999",
+      drawId: "draw-xyz",
+      notificationType: "account_invite",
+      customerState: "DISABLED",
+      status: "sent",
+      errorMessage: null,
+    });
+  });
+});

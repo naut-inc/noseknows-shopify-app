@@ -13,6 +13,9 @@ export interface AdminGraphQL {
   ) => Promise<Response>;
 }
 
+/** Shopify customer account state */
+export type CustomerState = "DISABLED" | "ENABLED" | "INVITED" | "DECLINED";
+
 /** Single lottery apply record stored in customer metafield */
 export interface LotteryApplyRecord {
   drop_id: string;

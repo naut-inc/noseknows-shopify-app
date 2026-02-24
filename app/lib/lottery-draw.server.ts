@@ -8,6 +8,11 @@
 import type { PrismaClient } from "@prisma/client";
 import type { AdminGraphQL, LotteryApplyRecord } from "./types.server";
 import { createPurchaseRight } from "./purchase-right.server";
+import { processInBatches } from "./batch-processor.server";
+import { sendWinnerNotifications } from "./winner-notification.server";
+
+// re-export: 既存のテストが lottery-draw.server から processInBatches をインポートしているため
+export { processInBatches };
 
 // ---------------------------------------------------------------------------
 // Types
@@ -23,6 +28,7 @@ export interface EnrichedApplicant {
   tags: string[];
   lotteryApplies: LotteryApplyRecord[];
   permanentBan: boolean;
+  state: string;
 }
 
 /** Result returned from executeDraw */
@@ -34,6 +40,9 @@ export interface DrawResult {
   losersCount: number;
   status: "completed" | "partial";
   failedUpdates: number;
+  notificationsSent: number;
+  notificationsFailed: number;
+  notificationsSkipped: number;
 }
 
 /** Customer metafield data fetched from Shopify */
@@ -42,58 +51,7 @@ interface CustomerMetafieldData {
   permanentBan: boolean;
   tags: string[];
   lotteryApplies: LotteryApplyRecord[];
-}
-
-// ---------------------------------------------------------------------------
-// processInBatches - Generic batch processor
-// ---------------------------------------------------------------------------
-
-/**
- * Process items in batches with a delay between each batch.
- *
- * @param items - Array of items to process
- * @param batchSize - Number of items per batch
- * @param processor - Async function to process each item
- * @param delayMs - Delay in milliseconds between batches
- * @returns Array of results with success/failure status
- */
-export async function processInBatches<T, R>(
-  items: T[],
-  batchSize: number,
-  processor: (item: T) => Promise<R>,
-  delayMs: number,
-): Promise<Array<{ item: T; result?: R; error?: Error }>> {
-  const results: Array<{ item: T; result?: R; error?: Error }> = [];
-
-  for (let i = 0; i < items.length; i += batchSize) {
-    const batch = items.slice(i, i + batchSize);
-
-    const batchResults = await Promise.allSettled(
-      batch.map((item) => processor(item)),
-    );
-
-    for (let j = 0; j < batch.length; j++) {
-      const settled = batchResults[j];
-      if (settled.status === "fulfilled") {
-        results.push({ item: batch[j], result: settled.value });
-      } else {
-        results.push({
-          item: batch[j],
-          error:
-            settled.reason instanceof Error
-              ? settled.reason
-              : new Error(String(settled.reason)),
-        });
-      }
-    }
-
-    // バッチ間のレートリミット対策
-    if (i + batchSize < items.length) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-
-  return results;
+  state: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +140,7 @@ export async function fetchCustomerMetafields(
             ... on Customer {
               id
               tags
+              state
               lotteryApplies: metafield(namespace: "nkf", key: "lottery_applies") {
                 value
               }
@@ -227,11 +186,13 @@ export async function fetchCustomerMetafields(
         }
       }
 
+      const parsedWeight = parseInt(node.weight?.value ?? "", 10);
       result.set(node.id, {
-        weight: node.weight?.value ? parseInt(node.weight.value, 10) : 0,
+        weight: Number.isNaN(parsedWeight) ? 0 : parsedWeight,
         permanentBan: node.permanentBan?.value === "true",
         tags: node.tags ?? [],
         lotteryApplies,
+        state: node.state ?? "DISABLED",
       });
     }
 
@@ -456,6 +417,9 @@ export async function executeDraw(
       losersCount: 0,
       status: "completed",
       failedUpdates: 0,
+      notificationsSent: 0,
+      notificationsFailed: 0,
+      notificationsSkipped: 0,
     };
   }
 
@@ -495,6 +459,7 @@ export async function executeDraw(
       tags: meta.tags,
       lotteryApplies: meta.lotteryApplies,
       permanentBan: false,
+      state: meta.state,
     });
   }
 
@@ -523,6 +488,9 @@ export async function executeDraw(
   });
 
   let failedUpdates = 0;
+  let notificationsSent = 0;
+  let notificationsFailed = 0;
+  let notificationsSkipped = 0;
 
   // Step 6: DBで当選者のステータスを更新
   if (winners.length > 0) {
@@ -533,6 +501,9 @@ export async function executeDraw(
   }
 
   // Step 7: Shopifyで当選者を更新 (タグ・メタフィールド・購入権)
+  // Shopify更新に成功した当選者のみを通知対象にするためdbIdを収集
+  const successfulWinnerDbIds = new Set<string>();
+
   if (winners.length > 0) {
     const winnerResults = await processInBatches(
       winners,
@@ -548,8 +519,34 @@ export async function executeDraw(
           `[draw] Failed to update winner ${r.item.shopifyCustomerId}:`,
           r.error.message,
         );
+      } else {
+        successfulWinnerDbIds.add(r.item.dbId);
       }
     }
+  }
+
+  // Step 7.5: 当選者への通知メール送信
+  // Shopify更新失敗した当選者は通知対象から除外
+  if (successfulWinnerDbIds.size > 0) {
+    const winnersForNotification = winners
+      .filter((w) => successfulWinnerDbIds.has(w.dbId))
+      .map((w) => ({
+        shopifyCustomerId: w.shopifyCustomerId,
+        email: w.email,
+        dropId: w.dropId,
+        drawId: draw.id,
+        state: metafieldMap.get(w.shopifyCustomerId)?.state ?? "DISABLED",
+      }));
+
+    const notificationResult = await sendWinnerNotifications(
+      admin,
+      db,
+      winnersForNotification,
+    );
+
+    notificationsSent = notificationResult.sent;
+    notificationsFailed = notificationResult.failed;
+    notificationsSkipped = notificationResult.skipped;
   }
 
   // Step 8: DBで落選者のステータスを更新
@@ -595,5 +592,8 @@ export async function executeDraw(
     losersCount: losers.length,
     status: finalStatus,
     failedUpdates,
+    notificationsSent,
+    notificationsFailed,
+    notificationsSkipped,
   };
 }
