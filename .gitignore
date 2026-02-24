@@ -36,3 +36,4 @@ database.sqlite
 # IDE / tool
 .cursor/
 .gemini/
+.env*.local

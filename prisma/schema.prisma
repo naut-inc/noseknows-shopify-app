@@ -46,6 +46,18 @@ model LotteryApply {
   @@index([dropId, status])
 }
 
+model LotteryDraw {
+  id              String   @id @default(cuid())
+  dropId          String   @unique
+  quotaRequested  Int
+  winnersSelected Int
+  totalApplicants Int
+  status          String   @default("completed")
+  drawnAt         DateTime @default(now())
+
+  @@index([status])
+}
+
 model RateLimit {
   id          String   @id @default(cuid())
   key         String   @unique

@@ -3,14 +3,9 @@
  * Uses Shopify Admin GraphQL API to manage customer data and metafields.
  */
 
-// Shopify Admin GraphQL APIのadminオブジェクトの型
-// authenticate.public.appProxy()から返されるadmin
-interface AdminGraphQL {
-  graphql: (
-    query: string,
-    options?: { variables?: Record<string, unknown> },
-  ) => Promise<Response>;
-}
+import type { AdminGraphQL, LotteryApplyRecord } from "./types.server";
+
+export type { LotteryApplyRecord };
 
 /** Minimal customer data returned from GraphQL queries */
 export interface CustomerData {
@@ -28,13 +23,6 @@ export interface CustomerData {
   weight: {
     value: string;
   } | null;
-}
-
-/** Single lottery apply record stored in metafield */
-export interface LotteryApplyRecord {
-  drop_id: string;
-  applied_at: string;
-  status: string;
 }
 
 /**
