@@ -1,0 +1,32 @@
+query RunInput {
+  localization {
+    language {
+      isoCode
+    }
+  }
+  cart {
+    buyerIdentity {
+      customer {
+        purchaseRight: metafield(namespace: "nkf", key: "purchase_right") {
+          value
+        }
+        numberOfOrders
+      }
+    }
+    currentTimestamp: attribute(key: "_nk_now") {
+      value
+    }
+    lines {
+      quantity
+      merchandise {
+        __typename
+        ... on ProductVariant {
+          id
+          product {
+            id
+          }
+        }
+      }
+    }
+  }
+}

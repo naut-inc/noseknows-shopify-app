@@ -1,0 +1,15 @@
+api_version = "2025-01"
+
+[[extensions]]
+name = "NOSE KNOWS Purchase Validation"
+handle = "nk-purchase-validation"
+type = "function"
+
+  [[extensions.targeting]]
+  target = "cart.validations.generate.run"
+  input_query = "src/run.graphql"
+  export = "run"
+
+  [extensions.build]
+  command = "npx tsc && npx esbuild src/run.ts --bundle --outfile=dist/function.js --format=esm --target=esnext"
+  path = "dist/function.js"
