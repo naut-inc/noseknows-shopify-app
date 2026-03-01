@@ -1,0 +1,13 @@
+{
+  "name": "cart-checkout-validation",
+  "private": true,
+  "scripts": {
+    "build": "npx tsc && npx esbuild src/run.ts --bundle --outfile=dist/function.js --format=esm --target=esnext",
+    "typegen": "shopify app function typegen"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "esbuild": "^0.24.0"
+  }
+}
