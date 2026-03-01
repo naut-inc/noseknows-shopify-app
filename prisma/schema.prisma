@@ -66,3 +66,20 @@ model RateLimit {
 
   @@index([windowStart])
 }
+
+model NotificationLog {
+  id                String   @id @default(cuid())
+  shopifyCustomerId String
+  email             String
+  dropId            String
+  drawId            String
+  notificationType  String
+  customerState     String
+  status            String
+  errorMessage      String?
+  sentAt            DateTime @default(now())
+
+  @@index([drawId])
+  @@index([shopifyCustomerId])
+  @@index([status])
+}

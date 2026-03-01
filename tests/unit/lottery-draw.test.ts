@@ -44,6 +44,7 @@ function makeApplicant(
     tags: overrides.tags ?? [],
     lotteryApplies: overrides.lotteryApplies ?? [],
     permanentBan: overrides.permanentBan ?? false,
+    state: overrides.state ?? "DISABLED",
   };
 }
 
@@ -782,5 +783,52 @@ describe("action handler - request validation", () => {
       expect(result).not.toBeNull();
       expect(result!.error).toBe("QUOTA_EXCEEDS_LIMIT");
     });
+  });
+});
+
+// ===========================================================================
+// W3: weight parsing - parseInt NaN guard
+// ===========================================================================
+
+describe("weight parsing (W3 fix)", () => {
+  // fetchCustomerMetafieldsで使用されるweight解析ロジックの単体テスト
+  // 実際のコード: const parsedWeight = parseInt(node.weight?.value ?? "", 10);
+  //              weight: Number.isNaN(parsedWeight) ? 0 : parsedWeight,
+  function parseWeight(value: string | undefined | null): number {
+    const parsedWeight = parseInt(value ?? "", 10);
+    return Number.isNaN(parsedWeight) ? 0 : parsedWeight;
+  }
+
+  it("should return 0 for empty string", () => {
+    expect(parseWeight("")).toBe(0);
+  });
+
+  it("should return 0 for non-numeric string 'abc'", () => {
+    expect(parseWeight("abc")).toBe(0);
+  });
+
+  it("should return 0 for undefined", () => {
+    expect(parseWeight(undefined)).toBe(0);
+  });
+
+  it("should return 0 for null", () => {
+    expect(parseWeight(null)).toBe(0);
+  });
+
+  it("should parse valid numeric string '10'", () => {
+    expect(parseWeight("10")).toBe(10);
+  });
+
+  it("should parse '0' as 0", () => {
+    expect(parseWeight("0")).toBe(0);
+  });
+
+  it("should parse negative '-5' correctly", () => {
+    expect(parseWeight("-5")).toBe(-5);
+  });
+
+  it("should parse leading-number string '42abc' as 42", () => {
+    // parseIntは先頭の数値部分のみ解析する
+    expect(parseWeight("42abc")).toBe(42);
   });
 });
