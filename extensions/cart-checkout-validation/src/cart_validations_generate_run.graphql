@@ -1,4 +1,4 @@
-query RunInput {
+query CartValidationsGenerateRunInput {
   localization {
     language {
       isoCode

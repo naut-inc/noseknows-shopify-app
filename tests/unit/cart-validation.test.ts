@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { run, type RunInput, type FunctionRunResult } from "../../extensions/cart-checkout-validation/src/run";
+import {
+  cartValidationsGenerateRun,
+  type CartValidationsGenerateRunInput,
+  type CartValidationsGenerateRunResult,
+} from "../../extensions/cart-checkout-validation/src/cart_validations_generate_run";
 
 // ---------------------------------------------------------------------------
 // Test Helpers
@@ -11,7 +15,7 @@ import { run, type RunInput, type FunctionRunResult } from "../../extensions/car
 function mockLine(
   quantity = 1,
   productId = "gid://shopify/Product/1",
-): RunInput["cart"]["lines"][number] {
+): CartValidationsGenerateRunInput["cart"]["lines"][number] {
   return {
     quantity,
     merchandise: {
@@ -25,17 +29,17 @@ function mockLine(
 }
 
 /**
- * Build a RunInput object with sensible defaults.
+ * Build a CartValidationsGenerateRunInput object with sensible defaults.
  * Override individual fields as needed.
  */
 function createInput(
   overrides: {
-    customer?: RunInput["cart"]["buyerIdentity"]["customer"];
-    currentTimestamp?: RunInput["cart"]["currentTimestamp"];
-    lines?: RunInput["cart"]["lines"];
+    customer?: CartValidationsGenerateRunInput["cart"]["buyerIdentity"]["customer"];
+    currentTimestamp?: CartValidationsGenerateRunInput["cart"]["currentTimestamp"];
+    lines?: CartValidationsGenerateRunInput["cart"]["lines"];
     locale?: string;
   } = {},
-): RunInput {
+): CartValidationsGenerateRunInput {
   return {
     localization: {
       language: {
@@ -55,8 +59,8 @@ function createInput(
 /**
  * Convenience: extract the first error message from a blocked result.
  */
-function firstErrorMessage(result: FunctionRunResult): string | undefined {
-  return result.operations[0]?.validationAdd?.errors[0]?.localizedMessage;
+function firstErrorMessage(result: CartValidationsGenerateRunResult): string | undefined {
+  return result.operations[0]?.validationAdd?.errors[0]?.message;
 }
 
 /**
@@ -85,7 +89,7 @@ describe("Cart Validation Function", () => {
       customer: null,
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(result.operations[0].validationAdd.errors).toHaveLength(1);
@@ -99,7 +103,7 @@ describe("Cart Validation Function", () => {
       customer: { purchaseRight: null, numberOfOrders: 0 },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(result.operations[0].validationAdd.errors[0].target).toBe("$.cart");
@@ -115,7 +119,7 @@ describe("Cart Validation Function", () => {
       },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -132,7 +136,7 @@ describe("Cart Validation Function", () => {
       },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -152,7 +156,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("expired");
@@ -170,7 +174,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(), mockLine()], // 2個 > quota 1
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("quantity limit");
@@ -188,7 +192,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(3)], // 1行で3個 > quota 2
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("quantity limit");
@@ -206,7 +210,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
   });
@@ -223,7 +227,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(2), mockLine(1)], // 合計3 = quota 3
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
   });
@@ -242,7 +246,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: null, // _nk_nowなし
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     // フェイルセーフ: _nk_nowがなければブロック
     expect(result.operations).toHaveLength(1);
@@ -255,7 +259,7 @@ describe("Cart Validation Function", () => {
       customer: null,
       lines: [],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
   });
@@ -266,7 +270,7 @@ describe("Cart Validation Function", () => {
       customer: { purchaseRight: null, numberOfOrders: 0 },
       lines: [],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
   });
@@ -278,7 +282,7 @@ describe("Cart Validation Function", () => {
       lines: [mockLine()],
       locale: "JA",
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("購入権限");
@@ -299,7 +303,7 @@ describe("Cart Validation Function", () => {
       lines: [mockLine()],
       locale: "JA",
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("有効期限");
@@ -318,7 +322,7 @@ describe("Cart Validation Function", () => {
       lines: [mockLine(), mockLine()],
       locale: "JA",
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("数量");
@@ -331,7 +335,7 @@ describe("Cart Validation Function", () => {
       lines: [mockLine()],
       locale: "FR",
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -350,7 +354,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: sameTime },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     // 同一時刻は期限切れではない（">" で比較しているため）
     expect(result.operations).toHaveLength(0);
@@ -372,7 +376,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     // quota型検証に失敗 -> parsePurchaseRight null -> no_right
     expect(result.operations).toHaveLength(1);
@@ -395,7 +399,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -417,7 +421,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -439,7 +443,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -461,7 +465,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("permission");
@@ -481,7 +485,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(1, "gid://shopify/Product/42")],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
   });
@@ -500,7 +504,7 @@ describe("Cart Validation Function", () => {
       currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(1, "gid://shopify/Product/99")],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("not covered");
@@ -524,7 +528,7 @@ describe("Cart Validation Function", () => {
         mockLine(1, "gid://shopify/Product/99"),
       ],
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("not covered");
@@ -545,7 +549,7 @@ describe("Cart Validation Function", () => {
       lines: [mockLine(1, "gid://shopify/Product/99")],
       locale: "JA",
     });
-    const result = run(input);
+    const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(1);
     expect(firstErrorMessage(result)).toContain("対象外");

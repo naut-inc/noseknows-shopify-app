@@ -1,13 +1,28 @@
 {
   "name": "cart-checkout-validation",
+  "version": "0.0.1",
   "private": true,
+  "license": "UNLICENSED",
   "scripts": {
-    "build": "npx tsc && npx esbuild src/run.ts --bundle --outfile=dist/function.js --format=esm --target=esnext",
-    "typegen": "shopify app function typegen"
+    "shopify": "npm exec -- shopify",
+    "typegen": "npm exec -- shopify app function typegen",
+    "build": "npm exec -- shopify app function build",
+    "preview": "npm exec -- shopify app function run",
+    "test": "vitest"
   },
-  "dependencies": {},
-  "devDependencies": {
-    "typescript": "^5.9.0",
-    "esbuild": "^0.24.0"
+  "codegen": {
+    "schema": "schema.graphql",
+    "documents": "src/*.graphql",
+    "generates": {
+      "./generated/api.ts": {
+        "plugins": [
+          "typescript",
+          "typescript-operations"
+        ]
+      }
+    },
+    "config": {
+      "omitOperationSuffix": true
+    }
   }
 }
