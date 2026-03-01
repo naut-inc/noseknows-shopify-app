@@ -16,7 +16,7 @@ interface PurchaseRight {
  * Validation error returned by the function.
  */
 interface ValidationError {
-  localizedMessage: string;
+  message: string;
   target: string;
 }
 
@@ -68,7 +68,7 @@ interface Localization {
 /**
  * Full input shape for the Cart Validation Function.
  */
-export interface RunInput {
+export interface CartValidationsGenerateRunInput {
   localization: Localization;
   cart: {
     buyerIdentity: {
@@ -82,7 +82,7 @@ export interface RunInput {
 /**
  * Function result shape.
  */
-export interface FunctionRunResult {
+export interface CartValidationsGenerateRunResult {
   operations: Array<{
     validationAdd: {
       errors: ValidationError[];
@@ -126,7 +126,7 @@ function msg(locale: string, key: string): string {
 /**
  * Build the function result from a list of validation errors.
  */
-function buildResult(errors: ValidationError[]): FunctionRunResult {
+function buildResult(errors: ValidationError[]): CartValidationsGenerateRunResult {
   if (errors.length === 0) {
     return { operations: [] };
   }
@@ -179,7 +179,7 @@ function parsePurchaseRight(raw: string): PurchaseRight | null {
  * 5. Quota exceeded -> block
  * 6. Product mismatch (drop_id) -> block
  */
-export function run(input: RunInput): FunctionRunResult {
+export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInput): CartValidationsGenerateRunResult {
   const locale = input.localization?.language?.isoCode?.toLowerCase() ?? "en";
   const errors: ValidationError[] = [];
   const customer = input.cart.buyerIdentity?.customer;
@@ -192,7 +192,7 @@ export function run(input: RunInput): FunctionRunResult {
   // Case 1: 未ログイン（ゲストチェックアウト）
   if (!customer) {
     errors.push({
-      localizedMessage: msg(locale, "no_right"),
+      message: msg(locale, "no_right"),
       target: "$.cart",
     });
     return buildResult(errors);
@@ -202,7 +202,7 @@ export function run(input: RunInput): FunctionRunResult {
   const purchaseRightRaw = customer.purchaseRight?.value;
   if (!purchaseRightRaw) {
     errors.push({
-      localizedMessage: msg(locale, "no_right"),
+      message: msg(locale, "no_right"),
       target: "$.cart",
     });
     return buildResult(errors);
@@ -212,7 +212,7 @@ export function run(input: RunInput): FunctionRunResult {
   const purchaseRight = parsePurchaseRight(purchaseRightRaw);
   if (!purchaseRight) {
     errors.push({
-      localizedMessage: msg(locale, "no_right"),
+      message: msg(locale, "no_right"),
       target: "$.cart",
     });
     return buildResult(errors);
@@ -223,7 +223,7 @@ export function run(input: RunInput): FunctionRunResult {
   // _nk_nowがない場合はフェイルセーフでブロック（改ざん防止）
   if (!nowRaw) {
     errors.push({
-      localizedMessage: msg(locale, "expired"),
+      message: msg(locale, "expired"),
       target: "$.cart",
     });
     return buildResult(errors);
@@ -232,7 +232,7 @@ export function run(input: RunInput): FunctionRunResult {
     // ISO 8601文字列同士の辞書順比較で時系列比較が可能
     if (nowRaw > purchaseRight.expires_at) {
       errors.push({
-        localizedMessage: msg(locale, "expired"),
+        message: msg(locale, "expired"),
         target: "$.cart",
       });
       return buildResult(errors);
@@ -246,7 +246,7 @@ export function run(input: RunInput): FunctionRunResult {
   );
   if (totalQuantity > (purchaseRight.quota ?? 1)) {
     errors.push({
-      localizedMessage: msg(locale, "quota"),
+      message: msg(locale, "quota"),
       target: "$.cart",
     });
     return buildResult(errors);
@@ -258,7 +258,7 @@ export function run(input: RunInput): FunctionRunResult {
   );
   if (hasWrongProduct) {
     errors.push({
-      localizedMessage: msg(locale, "wrong_product"),
+      message: msg(locale, "wrong_product"),
       target: "$.cart",
     });
     return buildResult(errors);
