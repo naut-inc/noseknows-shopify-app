@@ -151,7 +151,7 @@ export async function expireWinner(
             ownerId: expired.shopifyCustomerId,
             namespace: "nkf",
             key: "purchase_right",
-            value: "",
+            value: "null",
             type: "json",
           },
           {
@@ -159,7 +159,7 @@ export async function expireWinner(
             namespace: "nkf",
             key: "penalty_until",
             value: penaltyUntil,
-            type: "single_line_text_field",
+            type: "date_time",
           },
           {
             ownerId: expired.shopifyCustomerId,
