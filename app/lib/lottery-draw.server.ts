@@ -6,7 +6,11 @@
  */
 
 import type { PrismaClient } from "@prisma/client";
-import type { AdminGraphQL, LotteryApplyRecord } from "./types.server";
+import type {
+  AdminGraphQL,
+  DrawOptions,
+  LotteryApplyRecord,
+} from "./types.server";
 import { createPurchaseRight } from "./purchase-right.server";
 import { processInBatches } from "./batch-processor.server";
 import { sendWinnerNotifications } from "./winner-notification.server";
@@ -49,6 +53,7 @@ export interface DrawResult {
 interface CustomerMetafieldData {
   weight: number;
   permanentBan: boolean;
+  penaltyUntil: string | null;
   tags: string[];
   lotteryApplies: LotteryApplyRecord[];
   state: string;
@@ -150,6 +155,9 @@ export async function fetchCustomerMetafields(
               weight: metafield(namespace: "nkf", key: "lottery_weight") {
                 value
               }
+              penaltyUntil: metafield(namespace: "nkf", key: "penalty_until") {
+                value
+              }
             }
           }
         }`,
@@ -190,6 +198,7 @@ export async function fetchCustomerMetafields(
       result.set(node.id, {
         weight: Number.isNaN(parsedWeight) ? 0 : parsedWeight,
         permanentBan: node.permanentBan?.value === "true",
+        penaltyUntil: node.penaltyUntil?.value ?? null,
         tags: node.tags ?? [],
         lotteryApplies,
         state: node.state ?? "DISABLED",
@@ -362,6 +371,30 @@ export async function updateLoserInShopify(
 }
 
 // ---------------------------------------------------------------------------
+// resolveQuota - Resolve quota from DrawOptions
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the quota value from DrawOptions.
+ * Supports both direct quota and allocation plan + day.
+ *
+ * @param options - Draw options containing quota or allocationPlan+day
+ * @returns Resolved quota number
+ * @throws Error if neither quota nor allocationPlan+day is provided, or day is out of range
+ */
+export function resolveQuota(options: DrawOptions): number {
+  if (options.quota !== undefined) return options.quota;
+  if (options.allocationPlan && options.day !== undefined) {
+    const idx = options.day - 1;
+    if (idx < 0 || idx >= options.allocationPlan.length) {
+      throw new Error(`Day ${options.day} out of range for allocation_plan`);
+    }
+    return options.allocationPlan[idx];
+  }
+  throw new Error("Either quota or allocationPlan+day must be provided");
+}
+
+// ---------------------------------------------------------------------------
 // executeDraw - Main orchestrator
 // ---------------------------------------------------------------------------
 
@@ -371,7 +404,7 @@ export async function updateLoserInShopify(
  * Processing steps:
  * 1. Query pending LotteryApply records from DB
  * 2. Fetch customer metafields in bulk from Shopify
- * 3. Filter out banned customers
+ * 3. Filter out banned / penalized customers
  * 4. Run selectWinners algorithm
  * 5. Create LotteryDraw audit record
  * 6. Update winners in DB
@@ -383,15 +416,18 @@ export async function updateLoserInShopify(
  * @param admin - Shopify Admin GraphQL client
  * @param db - Prisma client instance
  * @param dropId - Product GID for the lottery drop
- * @param quota - Number of winners to select
+ * @param options - Draw options (quota directly, or allocationPlan+day)
  * @returns DrawResult with summary of the draw
  */
 export async function executeDraw(
   admin: AdminGraphQL,
   db: PrismaClient,
   dropId: string,
-  quota: number,
+  options: DrawOptions,
 ): Promise<DrawResult> {
+  const quota = resolveQuota(options);
+  // Allocation windowのday情報 (未指定時はデフォルト1)
+  const day = options.day ?? 1;
   // Step 1: DBからpendingの応募レコードを取得
   const pendingApplies = await db.lotteryApply.findMany({
     where: { dropId, status: "pending" },
@@ -402,6 +438,7 @@ export async function executeDraw(
     const draw = await db.lotteryDraw.create({
       data: {
         dropId,
+        day,
         quotaRequested: quota,
         winnersSelected: 0,
         totalApplicants: 0,
@@ -450,6 +487,11 @@ export async function executeDraw(
       continue;
     }
 
+    // penalty期間中の顧客は抽選対象から除外
+    if (meta.penaltyUntil && new Date(meta.penaltyUntil) > new Date()) {
+      continue;
+    }
+
     enrichedApplicants.push({
       dbId: apply.id,
       shopifyCustomerId: apply.shopifyCustomerId,
@@ -480,6 +522,7 @@ export async function executeDraw(
   const draw = await db.lotteryDraw.create({
     data: {
       dropId,
+      day,
       quotaRequested: quota,
       winnersSelected: winners.length,
       totalApplicants: enrichedApplicants.length,

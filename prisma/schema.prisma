@@ -48,13 +48,15 @@ model LotteryApply {
 
 model LotteryDraw {
   id              String   @id @default(cuid())
-  dropId          String   @unique
+  dropId          String
+  day             Int      @default(1)
   quotaRequested  Int
   winnersSelected Int
   totalApplicants Int
   status          String   @default("completed")
   drawnAt         DateTime @default(now())
 
+  @@unique([dropId, day])
   @@index([status])
 }
 
@@ -82,4 +84,17 @@ model NotificationLog {
   @@index([drawId])
   @@index([shopifyCustomerId])
   @@index([status])
+}
+
+// 購入記録（webhook冪等性保証 + 監査ログ）
+model PurchaseRecord {
+  id                String   @id @default(cuid())
+  shopifyCustomerId String
+  shopifyOrderId    String   @unique
+  email             String
+  dropId            String
+  purchasedAt       DateTime @default(now())
+
+  @@index([shopifyCustomerId])
+  @@index([dropId])
 }

@@ -10,7 +10,19 @@
     "preview": "npm exec -- shopify app function run",
     "test": "vitest"
   },
+  "dependencies": {
+    "@shopify/shopify_function": "^2.0.0"
+  },
   "devDependencies": {
     "esbuild": "^0.24.0"
+  },
+  "codegen": {
+    "schema": "schema.graphql",
+    "documents": ["src/**/*.graphql"],
+    "generates": {
+      "generated/api.ts": {
+        "plugins": ["typescript"]
+      }
+    }
   }
 }
