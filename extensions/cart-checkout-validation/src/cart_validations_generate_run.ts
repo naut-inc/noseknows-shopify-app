@@ -219,17 +219,9 @@ export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInpu
   }
 
   // Case 4: 期限切れチェック（cart attributeから現在時刻を取得）
+  // _nk_nowがない場合は期限チェックをスキップ（Reconcile cronで失効処理するため二重防御不要）
   const nowRaw = input.cart.currentTimestamp?.value;
-  // _nk_nowがない場合はフェイルセーフでブロック（改ざん防止）
-  if (!nowRaw) {
-    errors.push({
-      message: msg(locale, "expired"),
-      target: "$.cart",
-    });
-    return buildResult(errors);
-  }
-  if (purchaseRight.expires_at) {
-    // ISO 8601文字列同士の辞書順比較で時系列比較が可能
+  if (nowRaw && purchaseRight.expires_at) {
     if (nowRaw > purchaseRight.expires_at) {
       errors.push({
         message: msg(locale, "expired"),

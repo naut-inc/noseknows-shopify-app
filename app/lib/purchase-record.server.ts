@@ -172,9 +172,9 @@ export async function processPurchaseRecord(
       ownerId: shopifyCustomerId,
       namespace: "nkf",
       key: "purchase_right",
-      type: "single_line_text_field",
-      // 購入権を消費済みとして空文字列で上書き（削除の代替）
-      value: "",
+      type: "json",
+      // 購入権を消費済みとしてnullで上書き（削除の代替）
+      value: "null",
     },
     {
       ownerId: shopifyCustomerId,
