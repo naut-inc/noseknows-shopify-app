@@ -22,3 +22,22 @@ export interface LotteryApplyRecord {
   applied_at: string;
   status: string;
 }
+
+/** Purchase right JSON stored in nkf.purchase_right metafield */
+export interface PurchaseRight {
+  drop_id: string;
+  expires_at: string;
+  quota: number;
+}
+
+/** Draw options for executeDraw (supports both direct quota and allocation plan) */
+export interface DrawOptions {
+  allocationPlan?: number[];
+  day?: number;
+  quota?: number;
+}
+
+/** Penalty information for applicant filtering */
+export interface PenaltyInfo {
+  penaltyUntil?: string; // ISO 8601
+}

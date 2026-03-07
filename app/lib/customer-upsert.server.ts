@@ -199,16 +199,18 @@ export async function addApplyRecord(
 
 /**
  * Increment the customer's weight score.
- * 初回応募時にweight +1する。
+ * 初回応募時にweight加算する。NK_WAITLISTユーザーは+2（waitlist +1, apply +1）。
  *
  * @param admin - Shopify Admin GraphQL client
  * @param customerId - Shopify customer GID
  * @param currentWeight - Current weight value
+ * @param increment - Amount to increment (default: 1)
  */
 export async function incrementWeight(
   admin: AdminGraphQL,
   customerId: string,
   currentWeight: number,
+  increment: number = 1,
 ): Promise<void> {
   const response = await admin.graphql(
     `#graphql
@@ -230,7 +232,7 @@ export async function incrementWeight(
             ownerId: customerId,
             namespace: "nkf",
             key: "lottery_weight",
-            value: String(currentWeight + 1),
+            value: String(currentWeight + increment),
             type: "number_integer",
           },
         ],

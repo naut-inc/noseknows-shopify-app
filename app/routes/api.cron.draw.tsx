@@ -58,14 +58,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   // 2. リクエストボディのパースとバリデーション
-  let body: { drop_id?: string; quota?: number };
+  let body: {
+    drop_id?: string;
+    quota?: number;
+    allocation_plan?: number[];
+    day?: number;
+  };
   try {
     body = await request.json();
   } catch {
     return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
   }
 
-  const { drop_id: dropId, quota } = body;
+  const { drop_id: dropId, quota, allocation_plan, day } = body;
 
   // drop_idのバリデーション (GID形式)
   if (!dropId || typeof dropId !== "string") {
@@ -75,17 +80,52 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: false, error: "INVALID_DROP_ID" }, 400);
   }
 
-  // quotaのバリデーション (正の整数)
-  if (quota === undefined || quota === null) {
-    return jsonResponse({ ok: false, error: "INVALID_QUOTA" }, 400);
-  }
-  if (typeof quota !== "number" || !Number.isInteger(quota) || quota <= 0) {
+  // quota解決: allocation_plan+dayが優先、なければquotaを使用
+  let resolvedQuota: number;
+
+  if (allocation_plan !== undefined && day !== undefined) {
+    // allocation_planのバリデーション
+    if (
+      !Array.isArray(allocation_plan) ||
+      allocation_plan.length === 0 ||
+      !allocation_plan.every(
+        (n) => typeof n === "number" && Number.isInteger(n) && n > 0,
+      )
+    ) {
+      return jsonResponse(
+        { ok: false, error: "INVALID_ALLOCATION_PLAN" },
+        400,
+      );
+    }
+
+    // dayのバリデーション
+    if (
+      typeof day !== "number" ||
+      !Number.isInteger(day) ||
+      day < 1 ||
+      day > allocation_plan.length
+    ) {
+      return jsonResponse({ ok: false, error: "INVALID_DAY" }, 400);
+    }
+
+    resolvedQuota = allocation_plan[day - 1];
+  } else if (quota !== undefined && quota !== null) {
+    // 後方互換: quotaのバリデーション (正の整数)
+    if (
+      typeof quota !== "number" ||
+      !Number.isInteger(quota) ||
+      quota <= 0
+    ) {
+      return jsonResponse({ ok: false, error: "INVALID_QUOTA" }, 400);
+    }
+    resolvedQuota = quota;
+  } else {
     return jsonResponse({ ok: false, error: "INVALID_QUOTA" }, 400);
   }
 
   // quota上限チェック (異常な値によるリソース枯渇を防止)
   const MAX_QUOTA = 1000;
-  if (quota > MAX_QUOTA) {
+  if (resolvedQuota > MAX_QUOTA) {
     return jsonResponse(
       { ok: false, error: "QUOTA_EXCEEDS_LIMIT", maxQuota: MAX_QUOTA },
       400,
@@ -118,7 +158,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     // 5. 抽選の実行 (冪等性はDB unique制約で保証)
-    const result = await executeDraw(admin, db, dropId, quota);
+    // DrawOptions形式でexecuteDrawに渡す
+    const drawOptions = allocation_plan
+      ? { allocationPlan: allocation_plan, day: day ?? 1 }
+      : { quota: resolvedQuota };
+    const result = await executeDraw(admin, db, dropId, drawOptions);
     return jsonResponse({ ok: true, ...result }, 200);
   } catch (error) {
     // 冪等性: Prisma unique constraint violation = 既に抽選済み
@@ -126,8 +170,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2002"
     ) {
+      // @@unique([dropId, day])に対応: 同一Drop+dayの既存レコードを検索
+      const drawDay = day ?? 1;
       const existingDraw = await db.lotteryDraw.findUnique({
-        where: { dropId },
+        where: { dropId_day: { dropId, day: drawDay } },
       });
       return jsonResponse(
         {

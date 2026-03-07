@@ -19,9 +19,13 @@ api_version = "2026-04"
   topics = [ "app/scopes_update" ]
   uri = "/webhooks/app/scopes_update"
 
+  [[webhooks.subscriptions]]
+  topics = [ "orders/paid" ]
+  uri = "/webhooks/orders/paid"
+
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "write_products,read_customers,write_customers"
+scopes = "write_products,read_customers,write_customers,read_orders"
 
 [app_proxy]
 url = "https://noseknows-shopify-app.vercel.app/apps/nk"

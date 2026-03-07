@@ -183,12 +183,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         },
       });
 
-      // 初回応募の場合はweight +1
+      // 初回応募の場合はweight加算（NK_WAITLISTユーザーは+2、それ以外は+1）
       if (existingApplies.length === 0) {
         const currentWeight = existingCustomer.weight?.value
           ? parseInt(existingCustomer.weight.value, 10)
           : 0;
-        await incrementWeight(admin, existingCustomer.id, currentWeight);
+        const isWaitlist = existingCustomer.tags.includes("NK_WAITLIST");
+        const increment = isWaitlist ? 2 : 1;
+        await incrementWeight(admin, existingCustomer.id, currentWeight, increment);
       }
     } else {
       // 6b. 新規顧客を作成 (createCustomer内でweight=1, lottery_applies設定済み)
