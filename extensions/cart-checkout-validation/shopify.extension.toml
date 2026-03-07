@@ -12,5 +12,5 @@ type = "function"
   export = "cart-validations-generate-run"
 
   [extensions.build]
-  command = "npx esbuild src/cart_validations_generate_run.ts --bundle --outfile=dist/index.js --format=esm --target=esnext"
-  path = "dist/index.wasm"
+  command = ""
+  path = "dist/function.wasm"
