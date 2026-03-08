@@ -9,11 +9,36 @@ function jsonResponse(data: Record<string, unknown>): Response {
   });
 }
 
+/** Apply entry returned from lottery_applies metafield */
+interface ApplyEntry {
+  drop_id: string;
+  applied_at: string;
+  status: string;
+}
+
+/** Purchase right returned from purchase_right metafield */
+interface PurchaseRight {
+  drop_id: string;
+  expires_at: string;
+}
+
+/** Shape of the GraphQL customer response */
+interface CustomerStatusResult {
+  id: string;
+  tags: string[];
+  metafield: { value: string } | null;
+  fragment: { value: string } | null;
+  purchasedDropIds: { value: string } | null;
+  purchaseRight: { value: string } | null;
+  penaltyUntil: { value: string } | null;
+}
+
 /**
  * GET /apps/nk/status
  *
- * ログイン顧客の抽選応募ステータスを取得するエンドポイント。
- * Shopify App Proxyが自動で logged_in_customer_id をクエリパラメータに付与。
+ * Retrieve the logged-in customer's lottery status, ownership fragment,
+ * purchase rights, penalty info, and tags.
+ * Shopify App Proxy automatically appends logged_in_customer_id as a query parameter.
  */
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   // 1. Shopify署名検証
@@ -27,8 +52,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   const loggedInCustomerId = url.searchParams.get("logged_in_customer_id");
 
+  // 未ログイン時はデフォルト値を返す
   if (!loggedInCustomerId) {
-    return jsonResponse({ ok: true, applies: [] });
+    return jsonResponse({
+      ok: true,
+      applies: [],
+      fragment: null,
+      purchased_drop_ids: [],
+      purchase_right: null,
+      penalty_until: null,
+      tags: [],
+    });
   }
 
   try {
@@ -37,13 +71,26 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ? loggedInCustomerId
       : `gid://shopify/Customer/${loggedInCustomerId}`;
 
-    // 3. 顧客のlottery_appliesメタフィールドを取得
+    // 3. 顧客のmetafieldとタグを一括取得
     const response = await admin.graphql(
       `#graphql
         query customerLotteryStatus($id: ID!) {
           customer(id: $id) {
             id
+            tags
             metafield(namespace: "nkf", key: "lottery_applies") {
+              value
+            }
+            fragment: metafield(namespace: "nkf", key: "ownership_fragment") {
+              value
+            }
+            purchasedDropIds: metafield(namespace: "nkf", key: "purchased_drop_ids") {
+              value
+            }
+            purchaseRight: metafield(namespace: "nkf", key: "purchase_right") {
+              value
+            }
+            penaltyUntil: metafield(namespace: "nkf", key: "penalty_until") {
               value
             }
           }
@@ -54,28 +101,75 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     );
 
     const json = await response.json();
-    const customer = json.data?.customer;
+    const customer = json.data?.customer as CustomerStatusResult | null;
 
     if (!customer) {
-      return jsonResponse({ ok: true, applies: [] });
+      return jsonResponse({
+        ok: true,
+        applies: [],
+        fragment: null,
+        purchased_drop_ids: [],
+        purchase_right: null,
+        penalty_until: null,
+        tags: [],
+      });
     }
 
-    // メタフィールドの値をパース
-    let applies: Array<{
-      drop_id: string;
-      applied_at: string;
-      status: string;
-    }> = [];
+    // --- メタフィールドの値をパース ---
 
+    // applies (既存ロジック + Array.isArrayガード)
+    let applies: ApplyEntry[] = [];
     if (customer.metafield?.value) {
       try {
-        applies = JSON.parse(customer.metafield.value);
+        const parsed = JSON.parse(customer.metafield.value);
+        applies = Array.isArray(parsed) ? parsed : [];
       } catch {
         applies = [];
       }
     }
 
-    return jsonResponse({ ok: true, applies });
+    // fragment
+    const fragment: string | null = customer.fragment?.value || null;
+
+    // purchased_drop_ids (JSONパース失敗時は空配列 + Array.isArrayガード)
+    let purchasedDropIds: string[] = [];
+    if (customer.purchasedDropIds?.value) {
+      try {
+        const parsed = JSON.parse(customer.purchasedDropIds.value);
+        purchasedDropIds = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        purchasedDropIds = [];
+      }
+    }
+
+    // purchase_right ("null"文字列はnullとして扱う)
+    let purchaseRight: PurchaseRight | null = null;
+    if (
+      customer.purchaseRight?.value &&
+      customer.purchaseRight.value !== "null"
+    ) {
+      try {
+        purchaseRight = JSON.parse(customer.purchaseRight.value);
+      } catch {
+        purchaseRight = null;
+      }
+    }
+
+    // penalty_until
+    const penaltyUntil: string | null = customer.penaltyUntil?.value || null;
+
+    // tags
+    const tags: string[] = customer.tags || [];
+
+    return jsonResponse({
+      ok: true,
+      applies,
+      fragment,
+      purchased_drop_ids: purchasedDropIds,
+      purchase_right: purchaseRight,
+      penalty_until: penaltyUntil,
+      tags,
+    });
   } catch (error) {
     console.error("Status query error:", error);
     return jsonResponse({ ok: false, error: "INTERNAL_ERROR" });
