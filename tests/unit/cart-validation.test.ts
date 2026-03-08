@@ -232,8 +232,8 @@ describe("Cart Validation Function", () => {
     expect(result.operations).toHaveLength(0);
   });
 
-  // Case 7: _nk_nowがない場合 -> フェイルセーフでブロック
-  it("blocks checkout when _nk_now is not set (fail-safe)", () => {
+  // Case 7: _nk_nowがない場合 -> 期限チェックをスキップ（Reconcile cronで失効処理するため二重防御不要）
+  it("skips expiry check when _nk_now is not set (reconcile cron handles expiration)", () => {
     const input = createInput({
       customer: {
         purchaseRight: {
@@ -248,9 +248,8 @@ describe("Cart Validation Function", () => {
     });
     const result = cartValidationsGenerateRun(input);
 
-    // フェイルセーフ: _nk_nowがなければブロック
-    expect(result.operations).toHaveLength(1);
-    expect(firstErrorMessage(result)).toContain("expired");
+    // _nk_nowがなければ期限チェックをスキップし、他のバリデーションのみ実行
+    expect(result.operations).toHaveLength(0);
   });
 
   // Case 8: カートが空
