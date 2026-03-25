@@ -319,6 +319,8 @@ export async function runBackfill(
       dropId: w.dropId,
       drawId,
       state: metafieldMap.get(w.shopifyCustomerId)?.state ?? "DISABLED",
+      lineUserId:
+        metafieldMap.get(w.shopifyCustomerId)?.lineUserId ?? undefined,
     }));
 
     const notificationResult = await sendWinnerNotifications(
