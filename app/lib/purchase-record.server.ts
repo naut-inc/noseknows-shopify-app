@@ -18,6 +18,7 @@ export interface PurchaseRecordResult {
   recorded: boolean;
   dropId?: string;
   reason?: string; // "no_purchase_right" | "product_mismatch" | "already_recorded"
+  weightBonus?: number;
 }
 
 // --- GraphQL queries ---
@@ -28,6 +29,7 @@ const CUSTOMER_METAFIELDS_QUERY = `#graphql
       metafield(namespace: "nkf", key: "purchase_right") { value }
       purchasedDropIds: metafield(namespace: "nkf", key: "purchased_drop_ids") { value }
       lotteryApplies: metafield(namespace: "nkf", key: "lottery_applies") { value }
+      weight: metafield(namespace: "nkf", key: "lottery_weight") { value }
     }
   }
 `;
@@ -61,6 +63,38 @@ function parsePurchaseRight(value: string | null | undefined): PurchaseRight | n
   } catch {
     return null;
   }
+}
+
+/**
+ * Calculate weight bonus for a purchase event.
+ *
+ * T9-5: 初回購入で+4、T9-6: 24h以内購入で+2、T9-7: 異なるDrop購入で+1(最大+2)。
+ *
+ * @param existingDropIds - Drops the customer has already purchased (before this purchase)
+ * @param currentDropId - The drop being purchased now
+ * @returns Total weight bonus to add
+ */
+export function calculatePurchaseWeightBonus(
+  existingDropIds: string[],
+  currentDropId: string,
+): number {
+  let bonus = 0;
+
+  // T9-5: 初回購入 +4
+  if (existingDropIds.length === 0) {
+    bonus += 4;
+  }
+
+  // T9-6: 有効な購入権での購入 = 24h以内（cart validationが保証）
+  bonus += 2;
+
+  // T9-7: 異なるDrop購入 +1 (最大+2)
+  const isNewDrop = !existingDropIds.includes(currentDropId);
+  if (isNewDrop && existingDropIds.length >= 1 && existingDropIds.length <= 2) {
+    bonus += 1;
+  }
+
+  return bonus;
 }
 
 /**
@@ -131,6 +165,10 @@ export async function processPurchaseRecord(
       return [];
     }
   })();
+  // Weight scoring: T9-5/T9-6/T9-7 (dropId追加前の状態で計算)
+  const currentWeight = parseInt(customer.weight?.value ?? "0", 10) || 0;
+  const weightBonus = calculatePurchaseWeightBonus(existingDropIds, dropId);
+
   if (!existingDropIds.includes(dropId)) {
     existingDropIds.push(dropId);
   }
@@ -190,6 +228,13 @@ export async function processPurchaseRecord(
       type: "single_line_text_field",
       value: fragment,
     },
+    {
+      ownerId: shopifyCustomerId,
+      namespace: "nkf",
+      key: "lottery_weight",
+      type: "number_integer",
+      value: String(currentWeight + weightBonus),
+    },
   ];
 
   const setResponse = await admin.graphql(METAFIELDS_SET_MUTATION, {
@@ -212,8 +257,8 @@ export async function processPurchaseRecord(
   }
 
   console.log(
-    `[purchase-record] Recorded purchase: customer=${shopifyCustomerId}, order=${shopifyOrderId}, drop=${dropId}`,
+    `[purchase-record] Recorded purchase: customer=${shopifyCustomerId}, order=${shopifyOrderId}, drop=${dropId}, weight=${currentWeight}+${weightBonus}=${currentWeight + weightBonus}`,
   );
 
-  return { recorded: true, dropId };
+  return { recorded: true, dropId, weightBonus };
 }
