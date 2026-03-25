@@ -50,18 +50,19 @@ async function verifyLineIdToken(
   });
 
   if (!response.ok) {
+    const errorBody = await response.text();
     console.error(
-      "LINE verify failed:",
+      "[liff-verify] LINE API error:",
       response.status,
-      await response.text(),
+      errorBody,
     );
     return null;
   }
 
   const data = await response.json();
 
-  // audクレームがChannel IDと一致するか確認 (二重チェック)
-  if (data.aud !== channelId) {
+  // audクレームがChannel IDと一致するか確認 (LINE APIがaudを数値で返す場合があるためString比較)
+  if (String(data.aud) !== String(channelId)) {
     console.error("LINE verify: aud mismatch", data.aud, channelId);
     return null;
   }
