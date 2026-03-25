@@ -9,6 +9,10 @@
 import type { PrismaClient } from "@prisma/client";
 import type { AdminGraphQL } from "./types.server";
 import { processInBatches } from "./batch-processor.server";
+import {
+  sendLinePushMessage,
+  buildWinnerLineMessage,
+} from "./line-messaging.server";
 
 export interface NotificationResult {
   sent: number;
@@ -22,6 +26,7 @@ export interface WinnerForNotification {
   dropId: string;
   drawId: string;
   state: string;
+  lineUserId?: string;
 }
 
 /**
@@ -75,13 +80,38 @@ export async function sendWinnerNotifications(
     winners,
     5, // API呼出しを含むため小さめのバッチ
     async (winner) => {
+      // LINE通知を優先: line_user_idがあればLINE Push Messageを試行
+      if (winner.lineUserId) {
+        const storeDomain = process.env.SHOP_DOMAIN ?? "noseknows.jp";
+        const lineMessages = buildWinnerLineMessage(storeDomain);
+        const lineResult = await sendLinePushMessage(
+          winner.lineUserId,
+          lineMessages,
+        );
+        if (lineResult.sent) {
+          return { type: "line_push" as const, status: "sent" as const };
+        }
+        // LINE送信失敗時はemailにフォールバック
+        console.warn(
+          `[notify] LINE push failed for ${winner.shopifyCustomerId}: ${lineResult.error}, falling back to email`,
+        );
+      }
+
+      // Email fallback: DISABLED/INVITEDにはaccount inviteを送信
       if (winner.state === "DISABLED" || winner.state === "INVITED") {
-        // DISABLED/INVITEDにはShopify標準のaccount inviteを送信
         await sendAccountInviteEmail(admin, winner.shopifyCustomerId);
         return { type: "account_invite" as const, status: "sent" as const };
       }
 
-      // ENABLED/DECLINEDの場合はスキップ (手動対応)
+      // ENABLED顧客: LINE送信失敗時はfailedとして記録 (通知漏れ防止)
+      if (winner.lineUserId) {
+        console.error(
+          `[notify] Customer ${winner.shopifyCustomerId} is ${winner.state} and LINE push failed, marking as failed`,
+        );
+        return { type: "line_fallback_failed" as const, status: "failed" as const };
+      }
+
+      // LINE未連携 + ENABLED/DECLINEDの場合はスキップ (手動対応)
       console.warn(
         `[notify] Customer ${winner.shopifyCustomerId} is ${winner.state}, skipping auto-notification`,
       );
@@ -98,8 +128,8 @@ export async function sendWinnerNotifications(
     let errorMessage: string | null = null;
 
     if (br.error) {
-      // API呼出しでエラーが発生
-      notificationType = "account_invite";
+      // API呼出しでエラーが発生 (LINE or email、どちらの経路かはlineUserIdで判別)
+      notificationType = winner.lineUserId ? "line_push" : "account_invite";
       status = "failed";
       errorMessage = br.error.message;
       result.failed++;
@@ -111,7 +141,8 @@ export async function sendWinnerNotifications(
       notificationType = br.result.type;
       status = br.result.status;
       if (status === "sent") result.sent++;
-      if (status === "skipped") result.skipped++;
+      else if (status === "failed") result.failed++;
+      else if (status === "skipped") result.skipped++;
     }
 
     // NotificationLogに記録

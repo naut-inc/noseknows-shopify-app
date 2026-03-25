@@ -57,6 +57,7 @@ interface CustomerMetafieldData {
   tags: string[];
   lotteryApplies: LotteryApplyRecord[];
   state: string;
+  lineUserId: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +159,9 @@ export async function fetchCustomerMetafields(
               penaltyUntil: metafield(namespace: "nkf", key: "penalty_until") {
                 value
               }
+              lineUserId: metafield(namespace: "nkf", key: "line_user_id") {
+                value
+              }
             }
           }
         }`,
@@ -202,6 +206,7 @@ export async function fetchCustomerMetafields(
         tags: node.tags ?? [],
         lotteryApplies,
         state: node.state ?? "DISABLED",
+        lineUserId: node.lineUserId?.value ?? null,
       });
     }
 
@@ -579,6 +584,8 @@ export async function executeDraw(
         dropId: w.dropId,
         drawId: draw.id,
         state: metafieldMap.get(w.shopifyCustomerId)?.state ?? "DISABLED",
+        lineUserId:
+          metafieldMap.get(w.shopifyCustomerId)?.lineUserId ?? undefined,
       }));
 
     const notificationResult = await sendWinnerNotifications(

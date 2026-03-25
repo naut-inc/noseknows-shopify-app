@@ -31,6 +31,8 @@ interface CustomerStatusResult {
   purchasedDropIds: { value: string } | null;
   purchaseRight: { value: string } | null;
   penaltyUntil: { value: string } | null;
+  verified: { value: string } | null;
+  lineUserId: { value: string } | null;
 }
 
 /**
@@ -62,6 +64,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       purchase_right: null,
       penalty_until: null,
       tags: [],
+      verified: false,
+      has_line: false,
     });
   }
 
@@ -93,6 +97,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
             penaltyUntil: metafield(namespace: "nkf", key: "penalty_until") {
               value
             }
+            verified: metafield(namespace: "nkf", key: "verified") {
+              value
+            }
+            lineUserId: metafield(namespace: "nkf", key: "line_user_id") {
+              value
+            }
           }
         }`,
       {
@@ -112,6 +122,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         purchase_right: null,
         penalty_until: null,
         tags: [],
+        verified: false,
+        has_line: false,
       });
     }
 
@@ -161,6 +173,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // tags
     const tags: string[] = customer.tags || [];
 
+    // verified: metafieldの値が"true"の場合のみtrue
+    const verified: boolean = customer.verified?.value === "true";
+
+    // has_line: line_user_idが存在するかどうかのみ公開（プライバシー保護のため実値は非公開）
+    const hasLine: boolean =
+      customer.lineUserId?.value != null &&
+      customer.lineUserId.value.length > 0;
+
     return jsonResponse({
       ok: true,
       applies,
@@ -169,6 +189,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       purchase_right: purchaseRight,
       penalty_until: penaltyUntil,
       tags,
+      verified,
+      has_line: hasLine,
     });
   } catch (error) {
     console.error("Status query error:", error);
