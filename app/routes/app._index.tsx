@@ -19,10 +19,11 @@ const MAX_QUOTA = 1000;
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin } = await authenticate.admin(request);
 
+  // ACTIVEな商品のみを取得
   const response = await admin.graphql(
     `#graphql
       query products {
-        products(first: 20, sortKey: CREATED_AT, reverse: true) {
+        products(first: 50, sortKey: CREATED_AT, reverse: true, query: "status:ACTIVE") {
           edges {
             node {
               id
@@ -44,7 +45,40 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     take: 5,
   });
 
-  return { products, recentDraws };
+  // 抽選履歴のdropIdから商品名を解決
+  const drawProductIds = [...new Set(recentDraws.map((d) => d.dropId))];
+  const productTitleMap = new Map<string, string>();
+  if (drawProductIds.length > 0) {
+    const drawProductsResp = await admin.graphql(
+      `#graphql
+        query nodes($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Product {
+              id
+              title
+            }
+          }
+        }`,
+      { variables: { ids: drawProductIds } },
+    );
+    const drawProductsJson = await drawProductsResp.json();
+    const nodes = (drawProductsJson.data?.nodes ?? []) as Array<{
+      id?: string;
+      title?: string;
+    } | null>;
+    for (const node of nodes) {
+      if (node?.id && node?.title) {
+        productTitleMap.set(node.id, node.title);
+      }
+    }
+  }
+
+  const recentDrawsWithTitle = recentDraws.map((d) => ({
+    ...d,
+    productTitle: productTitleMap.get(d.dropId) ?? "(不明な商品)",
+  }));
+
+  return { products, recentDraws: recentDrawsWithTitle };
 };
 
 // --- Action: 抽選実行 or 繰り上げ実行 ---
@@ -317,20 +351,67 @@ export default function Index() {
       </s-section>
 
       {/* 実行結果 */}
-      {fetcher.data && (
-        <s-section heading="実行結果">
-          <s-box
-            padding="base"
-            borderWidth="base"
-            borderRadius="base"
-            background="subdued"
-          >
-            <pre style={{ margin: 0, fontSize: "12px", whiteSpace: "pre-wrap" }}>
-              <code>{JSON.stringify(fetcher.data, null, 2)}</code>
-            </pre>
-          </s-box>
-        </s-section>
-      )}
+      {fetcher.data && (() => {
+        const d = fetcher.data as Record<string, unknown>;
+        const isError = !d.ok;
+        return (
+          <s-section heading={isError ? "エラー" : "実行結果"}>
+            {isError ? (
+              <s-banner heading="処理に失敗しました" tone="critical">
+                {String(d.error ?? "不明なエラー")}
+              </s-banner>
+            ) : d.intent === "draw" ? (
+              <s-stack direction="block" gap="base">
+                <s-banner heading="抽選が完了しました" tone="success">
+                  {String(d.winnersSelected ?? 0)}名当選 / {String(d.totalApplicants ?? 0)}名応募
+                </s-banner>
+                <s-stack direction="inline" gap="base">
+                  <s-paragraph>
+                    <strong>当選: </strong>{String(d.winnersSelected ?? 0)}名
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>落選: </strong>{String(d.losersCount ?? 0)}名
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>更新失敗: </strong>{String(d.failedUpdates ?? 0)}件
+                  </s-paragraph>
+                </s-stack>
+                <s-stack direction="inline" gap="base">
+                  <s-paragraph>
+                    <strong>通知送信: </strong>{String(d.notificationsSent ?? 0)}件
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>通知失敗: </strong>{String(d.notificationsFailed ?? 0)}件
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>通知スキップ: </strong>{String(d.notificationsSkipped ?? 0)}件
+                  </s-paragraph>
+                </s-stack>
+              </s-stack>
+            ) : (
+              <s-stack direction="block" gap="base">
+                <s-banner heading="繰り上げ処理が完了しました" tone="success">
+                  期限切れ {String(d.expiredCount ?? 0)}件 / 繰り上げ {String(d.backfilledCount ?? 0)}名
+                </s-banner>
+                <s-stack direction="inline" gap="base">
+                  <s-paragraph>
+                    <strong>期限切れ: </strong>{String(d.expiredCount ?? 0)}名
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>繰り上げ当選: </strong>{String(d.backfilledCount ?? 0)}名
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>通知送信: </strong>{String(d.notificationsSent ?? 0)}件
+                  </s-paragraph>
+                  <s-paragraph>
+                    <strong>エラー: </strong>{String(d.errors ?? 0)}件
+                  </s-paragraph>
+                </s-stack>
+              </s-stack>
+            )}
+          </s-section>
+        );
+      })()}
 
       {/* 最近の抽選履歴 */}
       <s-section slot="aside" heading="最近の抽選履歴">
@@ -338,27 +419,27 @@ export default function Index() {
           <s-paragraph>まだ抽選が実行されていません</s-paragraph>
         ) : (
           <s-stack direction="block" gap="base">
-            {recentDraws.map(
-              (draw) => (
-                <s-box
-                  key={draw.id}
-                  padding="base"
-                  borderWidth="base"
-                  borderRadius="base"
-                >
-                  <s-paragraph>
-                    <strong>Day {draw.day} — {draw.status}</strong>
-                  </s-paragraph>
-                  <s-paragraph>
-                    {draw.winnersSelected}/{draw.totalApplicants}名当選
-                    (枠: {draw.quotaRequested})
-                  </s-paragraph>
-                  <s-paragraph>
-                    {new Date(draw.drawnAt).toLocaleString("ja-JP")}
-                  </s-paragraph>
-                </s-box>
-              ),
-            )}
+            {recentDraws.map((draw) => (
+              <s-box
+                key={draw.id}
+                padding="base"
+                borderWidth="base"
+                borderRadius="base"
+              >
+                <s-paragraph>
+                  <strong>{draw.productTitle}</strong>
+                </s-paragraph>
+                <s-paragraph>
+                  Day {draw.day} — {draw.status}
+                </s-paragraph>
+                <s-paragraph>
+                  {draw.winnersSelected}/{draw.totalApplicants}名当選 (枠: {draw.quotaRequested})
+                </s-paragraph>
+                <s-paragraph>
+                  {new Date(draw.drawnAt).toLocaleString("ja-JP")}
+                </s-paragraph>
+              </s-box>
+            ))}
           </s-stack>
         )}
       </s-section>
