@@ -6,11 +6,14 @@ import type {
 } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
+import { Prisma } from "@prisma/client";
 import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { executeDraw } from "../lib/lottery-draw.server";
 import { executeReconcile } from "../lib/reconcile.server";
 import db from "../db.server";
+
+const MAX_QUOTA = 1000;
 
 // --- Loader: 商品一覧+最近の抽選履歴を取得 ---
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -61,24 +64,70 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return { ok: false, error: "Drop IDを選択してください", intent };
     }
 
-    try {
-      if (allocationPlanStr && dayStr) {
-        const allocationPlan = JSON.parse(allocationPlanStr) as number[];
-        const day = parseInt(dayStr, 10);
-        const result = await executeDraw(admin, db, dropId, {
-          allocationPlan,
-          day,
-        });
-        return { ok: true, intent, ...result };
-      }
+    // allocation_plan/day/quotaのバリデーション
+    let drawOptions: { allocationPlan: number[]; day: number } | { quota: number };
+    let drawDay = 1;
 
-      const quota = parseInt(quotaStr, 10);
-      if (!quota || quota < 1) {
-        return { ok: false, error: "枠数を1以上で入力してください", intent };
+    if (allocationPlanStr && dayStr) {
+      let allocationPlan: number[];
+      try {
+        allocationPlan = JSON.parse(allocationPlanStr);
+      } catch {
+        return { ok: false, error: "Allocation PlanのJSON形式が不正です", intent };
       }
-      const result = await executeDraw(admin, db, dropId, { quota });
+      if (
+        !Array.isArray(allocationPlan) ||
+        allocationPlan.length === 0 ||
+        !allocationPlan.every(
+          (n) => typeof n === "number" && Number.isInteger(n) && n > 0,
+        )
+      ) {
+        return { ok: false, error: "Allocation Planは正の整数配列で指定してください", intent };
+      }
+      const day = parseInt(dayStr, 10);
+      if (!Number.isInteger(day) || day < 1 || day > allocationPlan.length) {
+        return {
+          ok: false,
+          error: `Dayは1〜${allocationPlan.length}の範囲で指定してください`,
+          intent,
+        };
+      }
+      const resolvedQuota = allocationPlan[day - 1];
+      if (resolvedQuota > MAX_QUOTA) {
+        return { ok: false, error: `枠数は${MAX_QUOTA}以下にしてください`, intent };
+      }
+      drawDay = day;
+      drawOptions = { allocationPlan, day };
+    } else {
+      const quota = parseInt(quotaStr, 10);
+      if (!Number.isInteger(quota) || quota < 1) {
+        return { ok: false, error: "枠数を1以上の整数で入力してください", intent };
+      }
+      if (quota > MAX_QUOTA) {
+        return { ok: false, error: `枠数は${MAX_QUOTA}以下にしてください`, intent };
+      }
+      drawOptions = { quota };
+    }
+
+    try {
+      const result = await executeDraw(admin, db, dropId, drawOptions);
       return { ok: true, intent, ...result };
     } catch (error) {
+      // 冪等性: Prisma unique constraint violation = 既に抽選済み
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        const existingDraw = await db.lotteryDraw.findUnique({
+          where: { dropId_day: { dropId, day: drawDay } },
+        });
+        return {
+          ok: false,
+          error: `この商品のDay ${drawDay}は既に抽選済みです（Draw ID: ${existingDraw?.id}）`,
+          intent,
+          drawId: existingDraw?.id,
+        };
+      }
       const msg = error instanceof Error ? error.message : String(error);
       return { ok: false, error: msg, intent };
     }
@@ -199,6 +248,17 @@ export default function Index() {
           <s-button
             variant="primary"
             onClick={() => {
+              const product = products.find(
+                (p: { id: string }) => p.id === selectedProduct,
+              );
+              const quotaInfo = useAllocation
+                ? `Allocation Plan ${allocationPlan} / Day ${day}`
+                : `枠数 ${quota}`;
+              const ok = window.confirm(
+                `以下の内容で抽選を実行しますか?\n\n商品: ${product?.title}\n${quotaInfo}\n\nこの操作は取り消せません。`,
+              );
+              if (!ok) return;
+
               const data: Record<string, string> = {
                 intent: "draw",
                 dropId: selectedProduct,
@@ -228,6 +288,13 @@ export default function Index() {
 
           <s-button
             onClick={() => {
+              const product = products.find(
+                (p: { id: string }) => p.id === selectedProduct,
+              );
+              const ok = window.confirm(
+                `以下の商品で繰り上げ処理を実行しますか?\n\n商品: ${product?.title}\n\n未購入の当選者にペナルティが適用されます。`,
+              );
+              if (!ok) return;
               fetcher.submit(
                 { intent: "reconcile", dropId: selectedProduct },
                 { method: "POST" },
