@@ -194,41 +194,46 @@ export default function Index() {
 
           <s-select
             label="Drop商品"
+            name="dropId"
+            placeholder="商品を選択..."
             value={selectedProduct}
             onChange={(e: Event) =>
               setSelectedProduct((e.target as HTMLSelectElement).value)
             }
           >
-            <option value="">商品を選択...</option>
             {products.map(
               (p: { id: string; title: string; status: string }) => (
-                <option key={p.id} value={p.id}>
+                <s-option key={p.id} value={p.id}>
                   {p.title} ({p.status})
-                </option>
+                </s-option>
               ),
             )}
           </s-select>
 
-          <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={useAllocation}
-              onChange={(e) => setUseAllocation(e.target.checked)}
-            />
-            Allocation Plan（日次配分）を使用
-          </label>
+          <s-checkbox
+            label="Allocation Plan（日次配分）を使用"
+            name="useAllocation"
+            checked={useAllocation}
+            onChange={(e: Event) =>
+              setUseAllocation((e.target as HTMLInputElement).checked)
+            }
+          />
 
           {useAllocation ? (
             <s-stack direction="inline" gap="base">
               <s-text-field
                 label="Allocation Plan (JSON)"
+                name="allocationPlan"
+                placeholder="[18, 9, 3]"
                 value={allocationPlan}
                 onChange={(e: Event) =>
                   setAllocationPlan((e.target as HTMLInputElement).value)
                 }
               />
-              <s-text-field
+              <s-number-field
                 label="Day (何日目か)"
+                name="day"
+                min={1}
                 value={day}
                 onChange={(e: Event) =>
                   setDay((e.target as HTMLInputElement).value)
@@ -236,8 +241,11 @@ export default function Index() {
               />
             </s-stack>
           ) : (
-            <s-text-field
+            <s-number-field
               label="当選枠数"
+              name="quota"
+              min={1}
+              max={1000}
               value={quota}
               onChange={(e: Event) =>
                 setQuota((e.target as HTMLInputElement).value)
