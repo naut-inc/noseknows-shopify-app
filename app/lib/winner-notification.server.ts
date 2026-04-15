@@ -82,7 +82,10 @@ export async function sendWinnerNotifications(
     async (winner) => {
       // LINE通知を優先: line_user_idがあればLINE Push Messageを試行
       if (winner.lineUserId) {
-        const storeDomain = process.env.SHOP_DOMAIN ?? "noseknows.jp";
+        // 顧客通知には顧客向けドメイン(CUSTOMER_DOMAIN)を使う。
+        // SHOP_DOMAINはShopify API用の myshopify.com ドメインのため使わない。
+        const storeDomain =
+          process.env.CUSTOMER_DOMAIN ?? "noseknows.jp";
         const lineMessages = buildWinnerLineMessage(storeDomain);
         const lineResult = await sendLinePushMessage(
           winner.lineUserId,
