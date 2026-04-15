@@ -1,247 +1,304 @@
-import { useEffect } from "react";
+import { useState, useEffect } from "react";
 import type {
   ActionFunctionArgs,
   HeadersFunction,
   LoaderFunctionArgs,
 } from "react-router";
-import { useFetcher } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
+import { executeDraw } from "../lib/lottery-draw.server";
+import { executeReconcile } from "../lib/reconcile.server";
+import db from "../db.server";
 
+// --- Loader: 商品一覧+最近の抽選履歴を取得 ---
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
-
-  return null;
-};
-
-export const action = async ({ request }: ActionFunctionArgs) => {
   const { admin } = await authenticate.admin(request);
-  const color = ["Red", "Orange", "Yellow", "Green"][
-    Math.floor(Math.random() * 4)
-  ];
+
   const response = await admin.graphql(
     `#graphql
-      mutation populateProduct($product: ProductCreateInput!) {
-        productCreate(product: $product) {
-          product {
-            id
-            title
-            handle
-            status
-            variants(first: 10) {
-              edges {
-                node {
-                  id
-                  price
-                  barcode
-                  createdAt
-                }
-              }
+      query products {
+        products(first: 20, sortKey: CREATED_AT, reverse: true) {
+          edges {
+            node {
+              id
+              title
+              status
             }
           }
         }
       }`,
-    {
-      variables: {
-        product: {
-          title: `${color} Snowboard`,
-        },
-      },
-    },
   );
-  const responseJson = await response.json();
+  const json = await response.json();
+  const products =
+    json.data?.products?.edges?.map(
+      (e: { node: { id: string; title: string; status: string } }) => e.node,
+    ) ?? [];
 
-  const product = responseJson.data!.productCreate!.product!;
-  const variantId = product.variants.edges[0]!.node!.id!;
+  const recentDraws = await db.lotteryDraw.findMany({
+    orderBy: { drawnAt: "desc" },
+    take: 5,
+  });
 
-  const variantResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpdateVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-        productVariants {
-          id
-          price
-          barcode
-          createdAt
-        }
+  return { products, recentDraws };
+};
+
+// --- Action: 抽選実行 or 繰り上げ実行 ---
+export const action = async ({ request }: ActionFunctionArgs) => {
+  const { admin } = await authenticate.admin(request);
+
+  const formData = await request.formData();
+  const intent = formData.get("intent") as string;
+
+  if (intent === "draw") {
+    const dropId = formData.get("dropId") as string;
+    const quotaStr = formData.get("quota") as string;
+    const allocationPlanStr = formData.get("allocationPlan") as string;
+    const dayStr = formData.get("day") as string;
+
+    if (!dropId || !dropId.startsWith("gid://shopify/Product/")) {
+      return { ok: false, error: "Drop IDを選択してください", intent };
+    }
+
+    try {
+      if (allocationPlanStr && dayStr) {
+        const allocationPlan = JSON.parse(allocationPlanStr) as number[];
+        const day = parseInt(dayStr, 10);
+        const result = await executeDraw(admin, db, dropId, {
+          allocationPlan,
+          day,
+        });
+        return { ok: true, intent, ...result };
       }
-    }`,
-    {
-      variables: {
-        productId: product.id,
-        variants: [{ id: variantId, price: "100.00" }],
-      },
-    },
-  );
 
-  const variantResponseJson = await variantResponse.json();
+      const quota = parseInt(quotaStr, 10);
+      if (!quota || quota < 1) {
+        return { ok: false, error: "枠数を1以上で入力してください", intent };
+      }
+      const result = await executeDraw(admin, db, dropId, { quota });
+      return { ok: true, intent, ...result };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: msg, intent };
+    }
+  }
 
-  return {
-    product: responseJson!.data!.productCreate!.product,
-    variant:
-      variantResponseJson!.data!.productVariantsBulkUpdate!.productVariants,
-  };
+  if (intent === "reconcile") {
+    const dropId = formData.get("dropId") as string;
+
+    if (!dropId || !dropId.startsWith("gid://shopify/Product/")) {
+      return { ok: false, error: "Drop IDを選択してください", intent };
+    }
+
+    try {
+      const result = await executeReconcile(admin, db, dropId);
+      return { ok: true, intent, ...result };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: msg, intent };
+    }
+  }
+
+  return { ok: false, error: "不明な操作です" };
 };
 
 export default function Index() {
+  const { products, recentDraws } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
-
   const shopify = useAppBridge();
+
+  const [selectedProduct, setSelectedProduct] = useState("");
+  const [quota, setQuota] = useState("1");
+  const [useAllocation, setUseAllocation] = useState(false);
+  const [allocationPlan, setAllocationPlan] = useState("[18, 9, 3]");
+  const [day, setDay] = useState("1");
+
   const isLoading =
     ["loading", "submitting"].includes(fetcher.state) &&
     fetcher.formMethod === "POST";
 
   useEffect(() => {
-    if (fetcher.data?.product?.id) {
-      shopify.toast.show("Product created");
+    if (!fetcher.data) return;
+    const d = fetcher.data as Record<string, unknown>;
+    if (d.ok) {
+      if (d.intent === "draw") {
+        shopify.toast.show(
+          `抽選完了: ${d.winnersSelected ?? 0}名当選 / ${d.totalApplicants ?? 0}名応募`,
+        );
+      } else if (d.intent === "reconcile") {
+        shopify.toast.show("繰り上げ処理が完了しました");
+      }
+    } else if (d.error) {
+      shopify.toast.show(String(d.error), { isError: true });
     }
-  }, [fetcher.data?.product?.id, shopify]);
-
-  const generateProduct = () => fetcher.submit({}, { method: "POST" });
+  }, [fetcher.data, shopify]);
 
   return (
-    <s-page heading="Shopify app template">
-      <s-button slot="primary-action" onClick={generateProduct}>
-        Generate a product
-      </s-button>
+    <s-page heading="NOSE KNOWS Drop管理">
+      {/* 抽選実行セクション */}
+      <s-section heading="抽選実行">
+        <s-stack direction="block" gap="base">
+          <s-paragraph>
+            Drop商品を選択し、当選枠数を指定して抽選を実行します。
+          </s-paragraph>
 
-      <s-section heading="Congrats on creating a new Shopify app 🎉">
-        <s-paragraph>
-          This embedded app template uses{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/tools/app-bridge"
-            target="_blank"
+          <s-select
+            label="Drop商品"
+            value={selectedProduct}
+            onChange={(e: Event) =>
+              setSelectedProduct((e.target as HTMLSelectElement).value)
+            }
           >
-            App Bridge
-          </s-link>{" "}
-          interface examples like an{" "}
-          <s-link href="/app/additional">additional page in the app nav</s-link>
-          , as well as an{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            Admin GraphQL
-          </s-link>{" "}
-          mutation demo, to provide a starting point for app development.
-        </s-paragraph>
-      </s-section>
-      <s-section heading="Get started with products">
-        <s-paragraph>
-          Generate a product with GraphQL and get the JSON output for that
-          product. Learn more about the{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql/latest/mutations/productCreate"
-            target="_blank"
-          >
-            productCreate
-          </s-link>{" "}
-          mutation in our API references.
-        </s-paragraph>
-        <s-stack direction="inline" gap="base">
-          <s-button
-            onClick={generateProduct}
-            {...(isLoading ? { loading: true } : {})}
-          >
-            Generate a product
-          </s-button>
-          {fetcher.data?.product && (
-            <s-button
-              onClick={() => {
-                shopify.intents.invoke?.("edit:shopify/Product", {
-                  value: fetcher.data?.product?.id,
-                });
-              }}
-              target="_blank"
-              variant="tertiary"
-            >
-              Edit product
-            </s-button>
-          )}
-        </s-stack>
-        {fetcher.data?.product && (
-          <s-section heading="productCreate mutation">
-            <s-stack direction="block" gap="base">
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.product, null, 2)}</code>
-                </pre>
-              </s-box>
+            <option value="">商品を選択...</option>
+            {products.map(
+              (p: { id: string; title: string; status: string }) => (
+                <option key={p.id} value={p.id}>
+                  {p.title} ({p.status})
+                </option>
+              ),
+            )}
+          </s-select>
 
-              <s-heading>productVariantsBulkUpdate mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.variant, null, 2)}</code>
-                </pre>
-              </s-box>
+          <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={useAllocation}
+              onChange={(e) => setUseAllocation(e.target.checked)}
+            />
+            Allocation Plan（日次配分）を使用
+          </label>
+
+          {useAllocation ? (
+            <s-stack direction="inline" gap="base">
+              <s-text-field
+                label="Allocation Plan (JSON)"
+                value={allocationPlan}
+                onChange={(e: Event) =>
+                  setAllocationPlan((e.target as HTMLInputElement).value)
+                }
+              />
+              <s-text-field
+                label="Day (何日目か)"
+                value={day}
+                onChange={(e: Event) =>
+                  setDay((e.target as HTMLInputElement).value)
+                }
+              />
             </s-stack>
-          </s-section>
+          ) : (
+            <s-text-field
+              label="当選枠数"
+              value={quota}
+              onChange={(e: Event) =>
+                setQuota((e.target as HTMLInputElement).value)
+              }
+            />
+          )}
+
+          <s-button
+            variant="primary"
+            onClick={() => {
+              const data: Record<string, string> = {
+                intent: "draw",
+                dropId: selectedProduct,
+              };
+              if (useAllocation) {
+                data.allocationPlan = allocationPlan;
+                data.day = day;
+              } else {
+                data.quota = quota;
+              }
+              fetcher.submit(data, { method: "POST" });
+            }}
+            {...(isLoading ? { loading: true } : {})}
+            disabled={!selectedProduct}
+          >
+            抽選を実行
+          </s-button>
+        </s-stack>
+      </s-section>
+
+      {/* 繰り上げ実行セクション */}
+      <s-section heading="繰り上げ・ペナルティ処理">
+        <s-stack direction="block" gap="base">
+          <s-paragraph>
+            24時間以内に購入しなかった当選者にペナルティを適用し、次点の応募者を繰り上げ当選させます。
+          </s-paragraph>
+
+          <s-button
+            onClick={() => {
+              fetcher.submit(
+                { intent: "reconcile", dropId: selectedProduct },
+                { method: "POST" },
+              );
+            }}
+            {...(isLoading ? { loading: true } : {})}
+            disabled={!selectedProduct}
+          >
+            繰り上げ処理を実行
+          </s-button>
+        </s-stack>
+      </s-section>
+
+      {/* 実行結果 */}
+      {fetcher.data && (
+        <s-section heading="実行結果">
+          <s-box
+            padding="base"
+            borderWidth="base"
+            borderRadius="base"
+            background="subdued"
+          >
+            <pre style={{ margin: 0, fontSize: "12px", whiteSpace: "pre-wrap" }}>
+              <code>{JSON.stringify(fetcher.data, null, 2)}</code>
+            </pre>
+          </s-box>
+        </s-section>
+      )}
+
+      {/* 最近の抽選履歴 */}
+      <s-section slot="aside" heading="最近の抽選履歴">
+        {recentDraws.length === 0 ? (
+          <s-paragraph>まだ抽選が実行されていません</s-paragraph>
+        ) : (
+          <s-stack direction="block" gap="base">
+            {recentDraws.map(
+              (draw) => (
+                <s-box
+                  key={draw.id}
+                  padding="base"
+                  borderWidth="base"
+                  borderRadius="base"
+                >
+                  <s-paragraph>
+                    <strong>Day {draw.day} — {draw.status}</strong>
+                  </s-paragraph>
+                  <s-paragraph>
+                    {draw.winnersSelected}/{draw.totalApplicants}名当選
+                    (枠: {draw.quotaRequested})
+                  </s-paragraph>
+                  <s-paragraph>
+                    {new Date(draw.drawnAt).toLocaleString("ja-JP")}
+                  </s-paragraph>
+                </s-box>
+              ),
+            )}
+          </s-stack>
         )}
       </s-section>
 
-      <s-section slot="aside" heading="App template specs">
-        <s-paragraph>
-          <s-text>Framework: </s-text>
-          <s-link href="https://reactrouter.com/" target="_blank">
-            React Router
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Interface: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/app-home/using-polaris-components"
-            target="_blank"
-          >
-            Polaris web components
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>API: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            GraphQL
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Database: </s-text>
-          <s-link href="https://www.prisma.io/" target="_blank">
-            Prisma
-          </s-link>
-        </s-paragraph>
-      </s-section>
-
-      <s-section slot="aside" heading="Next steps">
+      {/* ヘルプ */}
+      <s-section slot="aside" heading="操作ガイド">
         <s-unordered-list>
           <s-list-item>
-            Build an{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/getting-started/build-app-example"
-              target="_blank"
-            >
-              example app
-            </s-link>
+            商品を選択 → 枠数入力 → 「抽選を実行」
           </s-list-item>
           <s-list-item>
-            Explore Shopify&apos;s API with{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/tools/graphiql-admin-api"
-              target="_blank"
-            >
-              GraphiQL
-            </s-link>
+            抽選の翌日: 「繰り上げ処理を実行」で未購入者にペナルティ + 繰り上げ
+          </s-list-item>
+          <s-list-item>
+            Allocation Planを使う場合はDayを指定（Day 1, 2, 3...）
           </s-list-item>
         </s-unordered-list>
       </s-section>
