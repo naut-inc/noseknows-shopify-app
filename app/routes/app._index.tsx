@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import type {
   ActionFunctionArgs,
   HeadersFunction,
@@ -14,12 +14,13 @@ import { executeReconcile } from "../lib/reconcile.server";
 import db from "../db.server";
 
 const MAX_QUOTA = 1000;
+const HISTORY_LIMIT = 10;
 
-// --- Loader: 商品一覧+最近の抽選履歴を取得 ---
+// --- Loader: 商品一覧(+allocation_plan)+最近の抽選履歴 ---
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin } = await authenticate.admin(request);
 
-  // ACTIVEな商品のみを取得
+  // ACTIVE商品のみ、nkf.allocation_plan metafieldも含めて取得
   const response = await admin.graphql(
     `#graphql
       query products {
@@ -29,6 +30,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
               id
               title
               status
+              allocationPlan: metafield(namespace: "nkf", key: "allocation_plan") {
+                value
+              }
             }
           }
         }
@@ -37,12 +41,24 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const json = await response.json();
   const products =
     json.data?.products?.edges?.map(
-      (e: { node: { id: string; title: string; status: string } }) => e.node,
+      (e: {
+        node: {
+          id: string;
+          title: string;
+          status: string;
+          allocationPlan: { value: string } | null;
+        };
+      }) => ({
+        id: e.node.id,
+        title: e.node.title,
+        status: e.node.status,
+        allocationPlan: e.node.allocationPlan?.value ?? null,
+      }),
     ) ?? [];
 
   const recentDraws = await db.lotteryDraw.findMany({
     orderBy: { drawnAt: "desc" },
-    take: 5,
+    take: HISTORY_LIMIT,
   });
 
   // 抽選履歴のdropIdから商品名を解決
@@ -98,7 +114,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return { ok: false, error: "Drop IDを選択してください", intent };
     }
 
-    // allocation_plan/day/quotaのバリデーション
     let drawOptions: { allocationPlan: number[]; day: number } | { quota: number };
     let drawDay = 1;
 
@@ -147,7 +162,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const result = await executeDraw(admin, db, dropId, drawOptions);
       return { ok: true, intent, ...result };
     } catch (error) {
-      // 冪等性: Prisma unique constraint violation = 既に抽選済み
+      // 冪等性: P2002 = dropId+day既存
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === "P2002"
@@ -186,11 +201,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return { ok: false, error: "不明な操作です" };
 };
 
+type Product = {
+  id: string;
+  title: string;
+  status: string;
+  allocationPlan: string | null;
+};
+
 export default function Index() {
   const { products, recentDraws } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const shopify = useAppBridge();
 
+  const [productSearch, setProductSearch] = useState("");
   const [selectedProduct, setSelectedProduct] = useState("");
   const [quota, setQuota] = useState("1");
   const [useAllocation, setUseAllocation] = useState(false);
@@ -201,6 +224,48 @@ export default function Index() {
     ["loading", "submitting"].includes(fetcher.state) &&
     fetcher.formMethod === "POST";
 
+  // 商品検索フィルタ
+  const filteredProducts = useMemo(() => {
+    if (!productSearch.trim()) return products as Product[];
+    const q = productSearch.toLowerCase();
+    return (products as Product[]).filter((p) =>
+      p.title.toLowerCase().includes(q),
+    );
+  }, [products, productSearch]);
+
+  // 商品選択時にallocation_plan metafieldを自動入力
+  useEffect(() => {
+    if (!selectedProduct) return;
+    const product = (products as Product[]).find(
+      (p) => p.id === selectedProduct,
+    );
+    if (product?.allocationPlan) {
+      setAllocationPlan(product.allocationPlan);
+      setUseAllocation(true);
+    }
+  }, [selectedProduct, products]);
+
+  // Allocation Plan + Day から実枠数を計算（プレビュー用）
+  const allocationPreview = useMemo(() => {
+    if (!useAllocation) return null;
+    try {
+      const plan = JSON.parse(allocationPlan);
+      if (!Array.isArray(plan) || plan.length === 0) return null;
+      const dayNum = parseInt(day, 10);
+      if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > plan.length) {
+        return { valid: false, message: `Dayは1〜${plan.length}` };
+      }
+      const resolvedQuota = plan[dayNum - 1];
+      return {
+        valid: true,
+        message: `Day ${dayNum} = ${resolvedQuota}枠（全${plan.length}日: 合計${plan.reduce((a: number, b: number) => a + b, 0)}枠）`,
+      };
+    } catch {
+      return { valid: false, message: "JSONが不正" };
+    }
+  }, [useAllocation, allocationPlan, day]);
+
+  // Draw成功後にフォームリセット
   useEffect(() => {
     if (!fetcher.data) return;
     const d = fetcher.data as Record<string, unknown>;
@@ -209,6 +274,8 @@ export default function Index() {
         shopify.toast.show(
           `抽選完了: ${d.winnersSelected ?? 0}名当選 / ${d.totalApplicants ?? 0}名応募`,
         );
+        // 成功後は商品選択をクリア（誤って再実行を防止）
+        setSelectedProduct("");
       } else if (d.intent === "reconcile") {
         shopify.toast.show("繰り上げ処理が完了しました");
       }
@@ -226,6 +293,18 @@ export default function Index() {
             Drop商品を選択し、当選枠数を指定して抽選を実行します。
           </s-paragraph>
 
+          {products.length > 5 && (
+            <s-text-field
+              label="商品を検索"
+              name="productSearch"
+              placeholder="商品名で絞り込み..."
+              value={productSearch}
+              onChange={(e: Event) =>
+                setProductSearch((e.target as HTMLInputElement).value)
+              }
+            />
+          )}
+
           <s-select
             label="Drop商品"
             name="dropId"
@@ -235,13 +314,12 @@ export default function Index() {
               setSelectedProduct((e.target as HTMLSelectElement).value)
             }
           >
-            {products.map(
-              (p: { id: string; title: string; status: string }) => (
-                <s-option key={p.id} value={p.id}>
-                  {p.title} ({p.status})
-                </s-option>
-              ),
-            )}
+            {filteredProducts.map((p) => (
+              <s-option key={p.id} value={p.id}>
+                {p.title}
+                {p.allocationPlan ? " ★allocation_plan設定済" : ""}
+              </s-option>
+            ))}
           </s-select>
 
           <s-checkbox
@@ -254,25 +332,34 @@ export default function Index() {
           />
 
           {useAllocation ? (
-            <s-stack direction="inline" gap="base">
-              <s-text-field
-                label="Allocation Plan (JSON)"
-                name="allocationPlan"
-                placeholder="[18, 9, 3]"
-                value={allocationPlan}
-                onChange={(e: Event) =>
-                  setAllocationPlan((e.target as HTMLInputElement).value)
-                }
-              />
-              <s-number-field
-                label="Day (何日目か)"
-                name="day"
-                min={1}
-                value={day}
-                onChange={(e: Event) =>
-                  setDay((e.target as HTMLInputElement).value)
-                }
-              />
+            <s-stack direction="block" gap="base">
+              <s-stack direction="inline" gap="base">
+                <s-text-field
+                  label="Allocation Plan (JSON)"
+                  name="allocationPlan"
+                  placeholder="[18, 9, 3]"
+                  value={allocationPlan}
+                  onChange={(e: Event) =>
+                    setAllocationPlan((e.target as HTMLInputElement).value)
+                  }
+                />
+                <s-number-field
+                  label="Day (何日目か)"
+                  name="day"
+                  min={1}
+                  value={day}
+                  onChange={(e: Event) =>
+                    setDay((e.target as HTMLInputElement).value)
+                  }
+                />
+              </s-stack>
+              {allocationPreview && (
+                <s-banner
+                  tone={allocationPreview.valid ? "info" : "warning"}
+                >
+                  {allocationPreview.message}
+                </s-banner>
+              )}
             </s-stack>
           ) : (
             <s-number-field
@@ -290,8 +377,8 @@ export default function Index() {
           <s-button
             variant="primary"
             onClick={() => {
-              const product = products.find(
-                (p: { id: string }) => p.id === selectedProduct,
+              const product = (products as Product[]).find(
+                (p) => p.id === selectedProduct,
               );
               const quotaInfo = useAllocation
                 ? `Allocation Plan ${allocationPlan} / Day ${day}`
@@ -314,9 +401,9 @@ export default function Index() {
               fetcher.submit(data, { method: "POST" });
             }}
             {...(isLoading ? { loading: true } : {})}
-            disabled={!selectedProduct}
+            disabled={!selectedProduct || isLoading}
           >
-            抽選を実行
+            {isLoading ? "実行中..." : "抽選を実行"}
           </s-button>
         </s-stack>
       </s-section>
@@ -330,8 +417,8 @@ export default function Index() {
 
           <s-button
             onClick={() => {
-              const product = products.find(
-                (p: { id: string }) => p.id === selectedProduct,
+              const product = (products as Product[]).find(
+                (p) => p.id === selectedProduct,
               );
               const ok = window.confirm(
                 `以下の商品で繰り上げ処理を実行しますか?\n\n商品: ${product?.title}\n\n未購入の当選者にペナルティが適用されます。`,
@@ -343,15 +430,25 @@ export default function Index() {
               );
             }}
             {...(isLoading ? { loading: true } : {})}
-            disabled={!selectedProduct}
+            disabled={!selectedProduct || isLoading}
           >
-            繰り上げ処理を実行
+            {isLoading ? "実行中..." : "繰り上げ処理を実行"}
           </s-button>
         </s-stack>
       </s-section>
 
+      {/* 処理中ローディング */}
+      {isLoading && (
+        <s-section heading="処理中">
+          <s-stack direction="inline" gap="base" align-items="center">
+            <s-spinner accessibility-label="処理中" />
+            <s-paragraph>サーバーで処理を実行しています...</s-paragraph>
+          </s-stack>
+        </s-section>
+      )}
+
       {/* 実行結果 */}
-      {fetcher.data && (() => {
+      {!isLoading && fetcher.data && (() => {
         const d = fetcher.data as Record<string, unknown>;
         const isError = !d.ok;
         return (
@@ -414,7 +511,7 @@ export default function Index() {
       })()}
 
       {/* 最近の抽選履歴 */}
-      <s-section slot="aside" heading="最近の抽選履歴">
+      <s-section slot="aside" heading={`最近の抽選履歴（${recentDraws.length}件）`}>
         {recentDraws.length === 0 ? (
           <s-paragraph>まだ抽選が実行されていません</s-paragraph>
         ) : (
@@ -449,6 +546,9 @@ export default function Index() {
         <s-unordered-list>
           <s-list-item>
             商品を選択 → 枠数入力 → 「抽選を実行」
+          </s-list-item>
+          <s-list-item>
+            ★印付き商品はallocation_planが自動入力されます
           </s-list-item>
           <s-list-item>
             抽選の翌日: 「繰り上げ処理を実行」で未購入者にペナルティ + 繰り上げ
