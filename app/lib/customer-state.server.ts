@@ -1,0 +1,101 @@
+/**
+ * Member lifecycle state for the NOSE KNOWS lottery system.
+ *
+ * Memberページの状態ダッシュボードで表示する状態を判定する。
+ * Shopify customer metafields から7種類の状態を決定する。
+ *
+ * 判定優先度（上から順）:
+ * 1. LOCKED:     permanent_ban = true
+ * 2. PENALTY:    penalty_until > now
+ * 3. PURCHASED:  purchased_drop_ids の最新Drop
+ * 4. ACTIVE:     purchase_right.expires_at > now
+ * 5. WON:        lottery_applies[].status = "won"
+ * 6. APPLIED:    lottery_applies[].status = "pending"
+ * 7. WAITLISTED: NK_WAITLIST タグ
+ * 8. NONE:       上記いずれも該当しない
+ */
+
+import type { LotteryApplyRecord, PurchaseRight } from "./types.server";
+
+export type MemberState =
+  | { kind: "LOCKED"; reason: "permanent_ban" }
+  | { kind: "PENALTY"; until: string /* ISO 8601 */ }
+  | { kind: "PURCHASED"; dropId: string }
+  | { kind: "ACTIVE"; dropId: string; expiresAt: string }
+  | { kind: "WON"; dropId: string }
+  | { kind: "APPLIED"; dropId: string }
+  | { kind: "WAITLISTED" }
+  | { kind: "NONE" };
+
+/** 状態判定への入力データ */
+export interface MemberStateInput {
+  tags: string[];
+  permanentBan: boolean;
+  penaltyUntil: string | null;
+  purchasedDropIds: string[];
+  purchaseRight: PurchaseRight | null;
+  lotteryApplies: LotteryApplyRecord[];
+  now?: Date; // テスト用注入ポイント
+}
+
+/**
+ * Determine member lifecycle state from customer metafields.
+ *
+ * @param input - Customer metafield data
+ * @returns The current member state (highest priority match)
+ */
+export function determineMemberState(input: MemberStateInput): MemberState {
+  const now = input.now ?? new Date();
+
+  // 1. LOCKED: 永久BAN
+  if (input.permanentBan) {
+    return { kind: "LOCKED", reason: "permanent_ban" };
+  }
+
+  // 2. PENALTY: ペナルティ期間中
+  if (input.penaltyUntil) {
+    const until = new Date(input.penaltyUntil);
+    if (!Number.isNaN(until.getTime()) && until > now) {
+      return { kind: "PENALTY", until: input.penaltyUntil };
+    }
+  }
+
+  // 3. ACTIVE: 購入権が有効期限内（PURCHASEDより優先。同じdropの購入直後は4に該当、下の3で確定）
+  if (input.purchaseRight) {
+    const expires = new Date(input.purchaseRight.expires_at);
+    if (!Number.isNaN(expires.getTime()) && expires > now) {
+      return {
+        kind: "ACTIVE",
+        dropId: input.purchaseRight.drop_id,
+        expiresAt: input.purchaseRight.expires_at,
+      };
+    }
+  }
+
+  // 4. PURCHASED: 購入済みDrop（最新を表示）
+  if (input.purchasedDropIds.length > 0) {
+    const latestDropId =
+      input.purchasedDropIds[input.purchasedDropIds.length - 1]!;
+    return { kind: "PURCHASED", dropId: latestDropId };
+  }
+
+  // 5. WON: 当選したが購入権が失効（24h経過でexpiredに移行する前の状態）
+  const wonApply = input.lotteryApplies.find((a) => a.status === "won");
+  if (wonApply) {
+    return { kind: "WON", dropId: wonApply.drop_id };
+  }
+
+  // 6. APPLIED: 応募中
+  const pendingApply = input.lotteryApplies.find((a) => a.status === "pending");
+  if (pendingApply) {
+    return { kind: "APPLIED", dropId: pendingApply.drop_id };
+  }
+
+  // 7. WAITLISTED: ウェイトリスト登録済み
+  if (input.tags.includes("NK_WAITLIST")) {
+    return { kind: "WAITLISTED" };
+  }
+
+  // 8. NONE: いずれにも該当せず
+  return { kind: "NONE" };
+}

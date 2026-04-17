@@ -2,7 +2,11 @@ import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import { checkRateLimit, recordRateLimitHits, RATE_LIMITS } from "../lib/rate-limit.server";
-import { isValidEmail, isDisposableEmail } from "../lib/email-validation.server";
+import {
+  isValidEmail,
+  isDisposableEmail,
+  normalizeEmail,
+} from "../lib/email-validation.server";
 import {
   findCustomerByEmail,
   createCustomer,
@@ -49,7 +53,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: false, error: "INVALID_REQUEST" });
   }
 
-  const { email, drop_id: dropId, hp_field: hpField, _t: timestamp } = body;
+  const { email: rawEmail, drop_id: dropId, hp_field: hpField, _t: timestamp } = body;
+
+  // メール正規化: Gmailエイリアス/ドット除去で重複応募を防止
+  const email = rawEmail ? normalizeEmail(rawEmail) : undefined;
 
   // --- Bot Protection (early return) ---
 
@@ -93,7 +100,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   // 3e. レートリミット (Emailベース、チェックのみ)
-  const emailKey = email ? `email:${email.toLowerCase()}` : null;
+  // 既にnormalizeEmailで小文字化済み
+  const emailKey = email ? `email:${email}` : null;
   if (emailKey) {
     const emailAllowed = await checkRateLimit(
       db,
@@ -177,7 +185,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await db.lotteryApply.create({
         data: {
           shopifyCustomerId: existingCustomer.id,
-          email: email.toLowerCase(),
+          email,
           dropId,
           status: "pending",
         },
@@ -200,7 +208,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await db.lotteryApply.create({
         data: {
           shopifyCustomerId: customerId,
-          email: email.toLowerCase(),
+          email,
           dropId,
           status: "pending",
         },
