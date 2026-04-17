@@ -293,7 +293,7 @@ export default function Index() {
             Drop商品を選択し、当選枠数を指定して抽選を実行します。
           </s-paragraph>
 
-          {products.length > 5 && (
+          {products.length >= 5 && (
             <s-text-field
               label="商品を検索"
               name="productSearch"
