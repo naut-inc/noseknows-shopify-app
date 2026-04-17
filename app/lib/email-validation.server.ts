@@ -10,6 +10,34 @@ export function isValidEmail(email: string): boolean {
   return emailRegex.test(email) && email.length <= 254;
 }
 
+/**
+ * Normalize email address to prevent duplicate applications via aliases.
+ *
+ * Gmail/Googlemail 固有の正規化:
+ * - プラスエイリアスを除去 (user+xxx@gmail.com -> user@gmail.com)
+ * - ローカル部のドットを除去 (j.smith@gmail.com -> jsmith@gmail.com)
+ * - googlemail.com -> gmail.com に正規化
+ *
+ * その他のドメイン: 小文字化のみ
+ *
+ * @param email - Email address to normalize
+ * @returns Normalized email address
+ */
+export function normalizeEmail(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  const parts = trimmed.split("@");
+  if (parts.length !== 2) return trimmed;
+  const [local, domain] = parts as [string, string];
+
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    const noAlias = local.split("+")[0] ?? "";
+    const noDots = noAlias.replace(/\./g, "");
+    return `${noDots}@gmail.com`;
+  }
+
+  return trimmed;
+}
+
 // 使い捨てメールドメインのハードコードリスト (上位約100ドメイン)
 // npm依存を避けるためにハードコードで管理
 const DISPOSABLE_DOMAINS: ReadonlySet<string> = new Set([

@@ -20,6 +20,31 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
+ * Query-aware mock dispatcher: respond based on the GraphQL query string.
+ * - customerSendAccountInviteEmail → invite response
+ * - customer(...) metafield(notification_log) → empty/null
+ * - metafieldsSet → empty userErrors
+ */
+function makeGraphqlDispatcher(
+  inviteResponse: Record<string, unknown>,
+): ReturnType<typeof vi.fn> {
+  return vi.fn().mockImplementation(async (query: string) => ({
+    json: async () => {
+      if (query.includes("customerSendAccountInviteEmail")) {
+        return inviteResponse;
+      }
+      if (query.includes("notification_log")) {
+        return { data: { customer: { metafield: null } } };
+      }
+      if (query.includes("metafieldsSet")) {
+        return { data: { metafieldsSet: { userErrors: [] } } };
+      }
+      return { data: {} };
+    },
+  }));
+}
+
+/**
  * Create a mock AdminGraphQL that resolves with the given response.
  */
 function mockAdmin(
@@ -34,11 +59,9 @@ function mockAdmin(
     },
   };
 
-  const graphql = vi.fn().mockResolvedValue({
-    json: async () => responseOverride ?? defaultResponse,
-  });
-
-  return { graphql };
+  return {
+    graphql: makeGraphqlDispatcher(responseOverride ?? defaultResponse),
+  };
 }
 
 /**
@@ -47,8 +70,8 @@ function mockAdmin(
 function mockAdminWithErrors(
   userErrors: Array<{ field: string[]; message: string }>,
 ): { graphql: ReturnType<typeof vi.fn> } {
-  const graphql = vi.fn().mockResolvedValue({
-    json: async () => ({
+  return {
+    graphql: makeGraphqlDispatcher({
       data: {
         customerSendAccountInviteEmail: {
           customer: null,
@@ -56,9 +79,7 @@ function mockAdminWithErrors(
         },
       },
     }),
-  });
-
-  return { graphql };
+  };
 }
 
 /**
@@ -148,7 +169,11 @@ describe("sendWinnerNotifications", () => {
     expect(result.sent).toBe(1);
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(0);
-    expect(admin.graphql).toHaveBeenCalledTimes(1);
+    // Invite送信 + notification_log取得 + metafieldsSet の3コール
+    const inviteCalls = admin.graphql.mock.calls.filter((c) =>
+      String(c[0]).includes("customerSendAccountInviteEmail"),
+    );
+    expect(inviteCalls).toHaveLength(1);
 
     // NotificationLog記録の確認
     expect(db.notificationLog.create).toHaveBeenCalledTimes(1);
@@ -192,7 +217,10 @@ describe("sendWinnerNotifications", () => {
     expect(result.sent).toBe(1);
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(0);
-    expect(admin.graphql).toHaveBeenCalledTimes(1);
+    const inviteCalls = admin.graphql.mock.calls.filter((c) =>
+      String(c[0]).includes("customerSendAccountInviteEmail"),
+    );
+    expect(inviteCalls).toHaveLength(1);
 
     const logData = db.notificationLog.create.mock.calls[0][0].data;
     expect(logData.notificationType).toBe("account_invite");
@@ -242,8 +270,11 @@ describe("sendWinnerNotifications", () => {
     expect(result.sent).toBe(3);
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(2);
-    // GraphQLはDISABLED 3名分のみ呼ばれる
-    expect(admin.graphql).toHaveBeenCalledTimes(3);
+    // Invite送信はDISABLED 3名分のみ
+    const inviteCalls = admin.graphql.mock.calls.filter((c) =>
+      String(c[0]).includes("customerSendAccountInviteEmail"),
+    );
+    expect(inviteCalls).toHaveLength(3);
     // 全5名分のNotificationLogが作成される
     expect(db.notificationLog.create).toHaveBeenCalledTimes(5);
   });
