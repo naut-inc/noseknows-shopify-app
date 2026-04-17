@@ -13,6 +13,10 @@ import {
   sendLinePushMessage,
   buildWinnerLineMessage,
 } from "./line-messaging.server";
+import {
+  appendNotificationLog,
+  type NotificationLogEntry,
+} from "./notification-log.server";
 
 export interface NotificationResult {
   sent: number;
@@ -148,7 +152,7 @@ export async function sendWinnerNotifications(
       else if (status === "skipped") result.skipped++;
     }
 
-    // NotificationLogに記録
+    // NotificationLogに記録（DB内部）
     await db.notificationLog.create({
       data: {
         shopifyCustomerId: winner.shopifyCustomerId,
@@ -161,6 +165,32 @@ export async function sendWinnerNotifications(
         errorMessage,
       },
     });
+
+    // 顧客metafield notification_log に追記（Memberページ表示用）
+    try {
+      const channels: NotificationLogEntry["channels"] = {};
+      if (notificationType === "line_push") {
+        channels.line = status === "sent" ? "sent" : "failed";
+      } else if (notificationType === "account_invite") {
+        channels.email = status === "sent" ? "sent" : "failed";
+      } else if (notificationType === "line_fallback_failed") {
+        channels.line = "failed";
+      }
+      // skip系はログしない（意味のある履歴だけ）
+      if (channels.line || channels.email) {
+        await appendNotificationLog(admin, winner.shopifyCustomerId, {
+          type: "winner_notification",
+          drop_id: winner.dropId,
+          sent_at: new Date().toISOString(),
+          channels,
+        });
+      }
+    } catch (error) {
+      console.error(
+        `[notify] Failed to update notification_log metafield for ${winner.shopifyCustomerId}:`,
+        error,
+      );
+    }
   }
 
   return result;
