@@ -54,27 +54,43 @@ function extractRelevantDropId(state: MemberState): string | null {
   }
 }
 
-/** Drop商品のdraw_atを取得 */
-async function fetchDrawAt(
+/** Current drop info for member page header display */
+interface CurrentDropInfo {
+  number: number | null;
+  title: string;
+}
+
+/** Drop商品の draw_at / drop_number / title を取得 */
+async function fetchDropInfo(
   admin: AdminGraphQL,
   productId: string,
-): Promise<string | null> {
+): Promise<{ drawAt: string | null; currentDrop: CurrentDropInfo | null }> {
   try {
     const response = await admin.graphql(
       `#graphql
-        query productDrawAt($id: ID!) {
+        query productDropInfo($id: ID!) {
           product(id: $id) {
-            drawAt: metafield(namespace: "nkf", key: "draw_at") {
-              value
-            }
+            title
+            drawAt: metafield(namespace: "nkf", key: "draw_at") { value }
+            dropNumber: metafield(namespace: "nkf", key: "drop_number") { value }
           }
         }`,
       { variables: { id: productId } },
     );
     const json = await response.json();
-    return json.data?.product?.drawAt?.value ?? null;
+    const product = json.data?.product;
+    if (!product) return { drawAt: null, currentDrop: null };
+    const drawAt: string | null = product.drawAt?.value ?? null;
+    const title: string = product.title ?? "";
+    const numStr: string | undefined = product.dropNumber?.value;
+    const parsedNumber = numStr ? parseInt(numStr, 10) : NaN;
+    const number = Number.isNaN(parsedNumber) ? null : parsedNumber;
+    return {
+      drawAt,
+      currentDrop: title ? { number, title } : null,
+    };
   } catch {
-    return null;
+    return { drawAt: null, currentDrop: null };
   }
 }
 
@@ -109,6 +125,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     state: { kind: "NONE" } as MemberState,
     notification_log: [] as NotificationLogEntry[],
     draw_at: null as string | null,
+    current_drop: null as CurrentDropInfo | null,
   };
 
   if (!loggedInCustomerId) {
@@ -212,11 +229,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       lotteryApplies: applies,
     });
 
-    // 状態に関連する商品のdraw_atを取得
+    // 状態に関連する商品の draw_at / drop_number / title を取得
     const relevantDropId = extractRelevantDropId(state);
-    const drawAt = relevantDropId
-      ? await fetchDrawAt(admin, relevantDropId)
-      : null;
+    const dropInfo = relevantDropId
+      ? await fetchDropInfo(admin, relevantDropId)
+      : { drawAt: null, currentDrop: null };
 
     return jsonResponse({
       ok: true,
@@ -230,7 +247,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       has_line: hasLine,
       state,
       notification_log: notificationLog,
-      draw_at: drawAt,
+      draw_at: dropInfo.drawAt,
+      current_drop: dropInfo.currentDrop,
     });
   } catch (error) {
     console.error("Status query error:", error);
