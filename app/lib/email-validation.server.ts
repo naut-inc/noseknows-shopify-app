@@ -20,6 +20,10 @@ export function isValidEmail(email: string): boolean {
  *
  * その他のドメイン: 小文字化のみ
  *
+ * NOTE: `isValidEmail()` 通過後の入力のみを想定する。
+ * "a@b@c" のように @ が2つ以上含まれる形式は正規化せず、
+ * 小文字化+トリムした文字列をそのまま返す。
+ *
  * @param email - Email address to normalize
  * @returns Normalized email address
  */
