@@ -129,7 +129,7 @@ describe("sendAccountInviteEmail", () => {
       "gid://shopify/Customer/1001",
     );
     expect(options.variables.email.subject).toBe(
-      "NOSE KNOWS - Your access is ready",
+      "NOSE KNOWS 当選のお知らせ",
     );
   });
 

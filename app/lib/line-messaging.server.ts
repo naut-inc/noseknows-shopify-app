@@ -70,9 +70,11 @@ export function buildWinnerLineMessage(
       text: [
         "NOSE KNOWS",
         "",
-        "You have been selected.",
-        "Your purchase window expires in 24 hours.",
+        "当選のお知らせ",
+        "ご購入いただける状態になりました。",
+        "購入期限: 24時間以内",
         "",
+        "以下のリンクからお進みください。",
         `https://${storeDomain}/account/login`,
       ].join("\n"),
     },
