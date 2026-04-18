@@ -52,9 +52,13 @@ export async function sendAccountInviteEmail(
       variables: {
         customerId,
         email: {
-          subject: "NOSE KNOWS - Your access is ready",
-          customMessage:
-            "You have been selected. Set your password to activate your account. Your purchase window expires in 24 hours.",
+          subject: "NOSE KNOWS 当選のお知らせ",
+          customMessage: [
+            "ご購入いただける状態になりました。",
+            "購入期限: 24時間以内",
+            "",
+            "以下のリンクからお進みください。",
+          ].join("\n"),
         },
       },
     },
