@@ -176,25 +176,25 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
     }
 
+    // Rate limitカウンター（送信成否に関わらず試行はリソース消費するため先に記録）
+    await recordRateLimitHits(db, [
+      { key: ipKey, windowMs: RESEND_LIMIT.windowMs },
+      { key: customerKey, windowMs: RESEND_LIMIT.windowMs },
+    ]);
+
     // いずれかが sent なら成功。失敗した場合はエラー
     const anySuccess = channels.line === "sent" || channels.email === "sent";
     if (!anySuccess) {
       return jsonResponse({ ok: false, error: "SEND_FAILED" });
     }
 
-    // ログ追記
+    // ログ追記（成功時のみ履歴として意味がある）
     await appendNotificationLog(admin, customerGid, {
       type: "resend",
       drop_id: dropId,
       sent_at: new Date().toISOString(),
       channels,
     });
-
-    // Rate limitカウンター
-    await recordRateLimitHits(db, [
-      { key: ipKey, windowMs: RESEND_LIMIT.windowMs },
-      { key: customerKey, windowMs: RESEND_LIMIT.windowMs },
-    ]);
 
     return jsonResponse({ ok: true, channels });
   } catch (error) {

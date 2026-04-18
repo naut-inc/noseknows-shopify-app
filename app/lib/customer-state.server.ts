@@ -7,8 +7,8 @@
  * 判定優先度（上から順）:
  * 1. LOCKED:     permanent_ban = true
  * 2. PENALTY:    penalty_until > now
- * 3. PURCHASED:  purchased_drop_ids の最新Drop
- * 4. ACTIVE:     purchase_right.expires_at > now
+ * 3. ACTIVE:     purchase_right.expires_at > now (購入可能期間中を優先)
+ * 4. PURCHASED:  purchased_drop_ids の最新Drop
  * 5. WON:        lottery_applies[].status = "won"
  * 6. APPLIED:    lottery_applies[].status = "pending"
  * 7. WAITLISTED: NK_WAITLIST タグ
@@ -60,7 +60,7 @@ export function determineMemberState(input: MemberStateInput): MemberState {
     }
   }
 
-  // 3. ACTIVE: 購入権が有効期限内（PURCHASEDより優先。同じdropの購入直後は4に該当、下の3で確定）
+  // 3. ACTIVE: 購入権が有効期限内（PURCHASEDより優先。期限切れ時は次の4で PURCHASED に確定）
   if (input.purchaseRight) {
     const expires = new Date(input.purchaseRight.expires_at);
     if (!Number.isNaN(expires.getTime()) && expires > now) {
