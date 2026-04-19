@@ -6,6 +6,10 @@
 import { Prisma } from "@prisma/client";
 import type { AdminGraphQL, LotteryApplyRecord, PurchaseRight } from "./types.server";
 import { generateOwnershipFragment } from "./fragment-generator.server";
+import {
+  sendLinePushMessage,
+  buildPurchaseCompleteLineMessage,
+} from "./line-messaging.server";
 
 export interface PurchaseRecordInput {
   shopifyCustomerId: string; // GID形式
@@ -30,6 +34,7 @@ const CUSTOMER_METAFIELDS_QUERY = `#graphql
       purchasedDropIds: metafield(namespace: "nkf", key: "purchased_drop_ids") { value }
       lotteryApplies: metafield(namespace: "nkf", key: "lottery_applies") { value }
       weight: metafield(namespace: "nkf", key: "lottery_weight") { value }
+      lineUserId: metafield(namespace: "nkf", key: "line_user_id") { value }
     }
   }
 `;
@@ -259,6 +264,24 @@ export async function processPurchaseRecord(
   console.log(
     `[purchase-record] Recorded purchase: customer=${shopifyCustomerId}, order=${shopifyOrderId}, drop=${dropId}, weight=${currentWeight}+${weightBonus}=${currentWeight + weightBonus}`,
   );
+
+  // 7. LINE連携済み顧客にMemberページへ誘導するpush通知 (0419 #8 SNS拡散)
+  // 失敗しても購入処理自体は成功扱い（catchでログのみ）
+  try {
+    const lineUserId = customer.lineUserId?.value;
+    if (lineUserId && lineUserId.length > 0) {
+      const storeDomain = process.env.CUSTOMER_DOMAIN ?? "noseknows.jp";
+      const messages = buildPurchaseCompleteLineMessage(storeDomain, fragment);
+      const lineResult = await sendLinePushMessage(lineUserId, messages);
+      if (!lineResult.sent) {
+        console.warn(
+          `[purchase-record] LINE push failed for ${shopifyCustomerId}: ${lineResult.error}`,
+        );
+      }
+    }
+  } catch (error) {
+    console.error("[purchase-record] LINE notify error:", error);
+  }
 
   return { recorded: true, dropId, weightBonus };
 }
