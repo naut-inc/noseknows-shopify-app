@@ -54,13 +54,14 @@ function extractRelevantDropId(state: MemberState): string | null {
   }
 }
 
-/** Current drop info for member page header display */
+/** Current drop info for member page header + action button */
 interface CurrentDropInfo {
   number: number | null;
   title: string;
+  handle: string;
 }
 
-/** Drop商品の draw_at / drop_number / title を取得 */
+/** Drop商品の draw_at / drop_number / title / handle を取得 */
 async function fetchDropInfo(
   admin: AdminGraphQL,
   productId: string,
@@ -71,6 +72,7 @@ async function fetchDropInfo(
         query productDropInfo($id: ID!) {
           product(id: $id) {
             title
+            handle
             drawAt: metafield(namespace: "nkf", key: "draw_at") { value }
             dropNumber: metafield(namespace: "nkf", key: "drop_number") { value }
           }
@@ -82,12 +84,13 @@ async function fetchDropInfo(
     if (!product) return { drawAt: null, currentDrop: null };
     const drawAt: string | null = product.drawAt?.value ?? null;
     const title: string = product.title ?? "";
+    const handle: string = product.handle ?? "";
     const numStr: string | undefined = product.dropNumber?.value;
     const parsedNumber = numStr ? parseInt(numStr, 10) : NaN;
     const number = Number.isNaN(parsedNumber) ? null : parsedNumber;
     return {
       drawAt,
-      currentDrop: title ? { number, title } : null,
+      currentDrop: title ? { number, title, handle } : null,
     };
   } catch {
     return { drawAt: null, currentDrop: null };
