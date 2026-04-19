@@ -11,6 +11,7 @@ import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { executeDraw } from "../lib/lottery-draw.server";
 import { executeReconcile } from "../lib/reconcile.server";
+import { processPurchaseRecord } from "../lib/purchase-record.server";
 import db from "../db.server";
 
 const MAX_QUOTA = 1000;
@@ -198,6 +199,90 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
   }
 
+  if (intent === "manual-fragment") {
+    // テスト注文でorders/paid webhookが発火しなかった場合の手動リカバリ
+    const rawOrderId = ((formData.get("orderId") as string) || "").trim();
+    if (!rawOrderId) {
+      return { ok: false, error: "Order IDを入力してください", intent };
+    }
+
+    // 数値ID or GID どちらも受け付けて GID に正規化
+    let shopifyOrderId: string;
+    if (rawOrderId.startsWith("gid://shopify/Order/")) {
+      shopifyOrderId = rawOrderId;
+    } else if (/^\d+$/.test(rawOrderId)) {
+      shopifyOrderId = `gid://shopify/Order/${rawOrderId}`;
+    } else {
+      return {
+        ok: false,
+        error: "Order IDは数値 or gid://shopify/Order/... 形式で入力してください",
+        intent,
+      };
+    }
+
+    try {
+      // 注文詳細を取得
+      const orderResp = await admin.graphql(
+        `#graphql
+          query orderDetail($id: ID!) {
+            order(id: $id) {
+              id
+              email
+              customer { id }
+              lineItems(first: 50) {
+                edges { node { product { id } } }
+              }
+            }
+          }`,
+        { variables: { id: shopifyOrderId } },
+      );
+      const orderJson = await orderResp.json();
+      const order = orderJson.data?.order as
+        | {
+            id: string;
+            email: string | null;
+            customer: { id: string } | null;
+            lineItems: { edges: Array<{ node: { product: { id: string } | null } }> };
+          }
+        | null;
+
+      if (!order) {
+        return { ok: false, error: "該当の注文が見つかりません", intent };
+      }
+      if (!order.customer?.id) {
+        return {
+          ok: false,
+          error: "顧客情報のない注文（ゲスト購入等）は処理できません",
+          intent,
+        };
+      }
+
+      const lineItemProductIds = order.lineItems.edges
+        .map((e) => e.node.product?.id)
+        .filter((id): id is string => !!id);
+
+      if (lineItemProductIds.length === 0) {
+        return {
+          ok: false,
+          error: "注文に商品が含まれていません",
+          intent,
+        };
+      }
+
+      const result = await processPurchaseRecord(admin, db, {
+        shopifyCustomerId: order.customer.id,
+        shopifyOrderId: order.id,
+        email: order.email ?? "",
+        lineItemProductIds,
+      });
+
+      return { ok: true, intent, ...result };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: msg, intent };
+    }
+  }
+
   return { ok: false, error: "不明な操作です" };
 };
 
@@ -219,6 +304,7 @@ export default function Index() {
   const [useAllocation, setUseAllocation] = useState(false);
   const [allocationPlan, setAllocationPlan] = useState("[18, 9, 3]");
   const [day, setDay] = useState("1");
+  const [manualOrderId, setManualOrderId] = useState("");
 
   const isLoading =
     ["loading", "submitting"].includes(fetcher.state) &&
@@ -278,6 +364,15 @@ export default function Index() {
         setSelectedProduct("");
       } else if (d.intent === "reconcile") {
         shopify.toast.show("繰り上げ処理が完了しました");
+      } else if (d.intent === "manual-fragment") {
+        if (d.recorded) {
+          shopify.toast.show("Fragment発行完了");
+          setManualOrderId("");
+        } else {
+          shopify.toast.show(
+            `スキップ: ${String(d.reason ?? "unknown")}`,
+          );
+        }
       }
     } else if (d.error) {
       shopify.toast.show(String(d.error), { isError: true });
@@ -437,6 +532,45 @@ export default function Index() {
         </s-stack>
       </s-section>
 
+      {/* 手動Fragment発行セクション */}
+      <s-section heading="手動Fragment発行">
+        <s-stack direction="block" gap="base">
+          <s-paragraph>
+            テスト注文等で orders/paid webhook が発火しなかった場合、Order ID を指定して
+            購入記録・Fragment発行・NK_EARLYタグ付与を手動で実行します。
+            既に処理済みの注文はスキップされます。
+          </s-paragraph>
+
+          <s-text-field
+            label="Order ID"
+            name="orderId"
+            placeholder="数値ID または gid://shopify/Order/..."
+            value={manualOrderId}
+            onChange={(e: Event) =>
+              setManualOrderId((e.target as HTMLInputElement).value)
+            }
+          />
+
+          <s-button
+            onClick={() => {
+              if (!manualOrderId.trim()) return;
+              const ok = window.confirm(
+                `Order ID "${manualOrderId}" で Fragment発行を実行しますか?\n\n顧客のpurchase_rightと注文商品が一致する場合のみ処理されます。`,
+              );
+              if (!ok) return;
+              fetcher.submit(
+                { intent: "manual-fragment", orderId: manualOrderId.trim() },
+                { method: "POST" },
+              );
+            }}
+            {...(isLoading ? { loading: true } : {})}
+            disabled={!manualOrderId.trim() || isLoading}
+          >
+            {isLoading ? "実行中..." : "Fragmentを発行"}
+          </s-button>
+        </s-stack>
+      </s-section>
+
       {/* 処理中ローディング */}
       {isLoading && (
         <s-section heading="処理中">
@@ -484,6 +618,24 @@ export default function Index() {
                     <strong>通知スキップ: </strong>{String(d.notificationsSkipped ?? 0)}件
                   </s-paragraph>
                 </s-stack>
+              </s-stack>
+            ) : d.intent === "manual-fragment" ? (
+              <s-stack direction="block" gap="base">
+                {d.recorded ? (
+                  <s-banner heading="Fragment発行完了" tone="success">
+                    Drop: {String(d.dropId ?? "-")} / weight_bonus: +{String(d.weightBonus ?? 0)}
+                  </s-banner>
+                ) : (
+                  <s-banner
+                    heading="処理スキップ"
+                    tone={d.reason === "already_recorded" ? "info" : "warning"}
+                  >
+                    理由: {String(d.reason ?? "unknown")}
+                    {d.reason === "no_purchase_right" && "（顧客のpurchase_rightが未設定）"}
+                    {d.reason === "product_mismatch" && "（注文商品とpurchase_rightのdrop_idが不一致）"}
+                    {d.reason === "already_recorded" && "（既に処理済み）"}
+                  </s-banner>
+                )}
               </s-stack>
             ) : (
               <s-stack direction="block" gap="base">
