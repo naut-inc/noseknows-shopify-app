@@ -80,3 +80,34 @@ export function buildWinnerLineMessage(
     },
   ];
 }
+
+/**
+ * Build the purchase-complete notification message for LINE (0419 #8).
+ *
+ * 購入完了後、Memberページ（Fragment表示あり）へ誘導してSNS拡散を狙う。
+ *
+ * @param storeDomain - 顧客向けドメイン (customer_domain)
+ * @param fragment - 発行された fragment 文字列（ellipsis付き想定）
+ * @returns LINE text message object
+ */
+export function buildPurchaseCompleteLineMessage(
+  storeDomain: string,
+  fragment: string,
+): LineTextMessage[] {
+  return [
+    {
+      type: "text",
+      text: [
+        "NOSE KNOWS",
+        "",
+        "ご購入ありがとうございました。",
+        "",
+        "あなたの Fragment:",
+        fragment,
+        "",
+        "メンバーページから確認・シェアできます。",
+        `https://${storeDomain}/pages/member`,
+      ].join("\n"),
+    },
+  ];
+}
