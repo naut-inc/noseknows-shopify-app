@@ -8,10 +8,9 @@
  * - 成功時: tokenのemailでShopify顧客を検索、状態を判定して簡易版のJSONを返す
  *
  * 簡易版として含めるもの:
- *   email (マスク版), state, current_drop, purchase_right, penalty_until,
- *   draw_at, has_line, verified
- * 含めないもの:
- *   fragment (完全な値), applies 全量, notification_log, tags
+ *   email (マスク版), state, current_drop, purchase_right, penalty_until, draw_at
+ * 含めないもの (個人属性の漏洩防止):
+ *   fragment, applies 全量, notification_log, tags, has_line, verified
  *
  * 顧客未発見 / BAN の場合は `{ ok: true, email: マスク版, state: { kind: "NONE" } }` を返す
  * (エンメレーション防止と同じ思想で「情報量ゼロ」に寄せる)。
@@ -86,8 +85,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         purchase_right: null,
         penalty_until: null,
         draw_at: null,
-        has_line: false,
-        verified: false,
       });
     }
 
@@ -101,8 +98,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         purchase_right: null,
         penalty_until: null,
         draw_at: null,
-        has_line: false,
-        verified: false,
       });
     }
 
@@ -139,8 +134,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         purchase_right: null,
         penalty_until: null,
         draw_at: null,
-        has_line: false,
-        verified: false,
       });
     }
 
@@ -168,8 +161,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       purchase_right: parsed.purchaseRight,
       penalty_until: parsed.penaltyUntil,
       draw_at: dropInfo.drawAt,
-      has_line: parsed.hasLine,
-      verified: parsed.verified,
     });
   } catch (error) {
     console.error("status-link verify error:", error);
