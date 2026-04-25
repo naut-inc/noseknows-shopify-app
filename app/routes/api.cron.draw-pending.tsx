@@ -1,0 +1,274 @@
+/**
+ * GET /api/cron/draw-pending
+ *
+ * 自動抽選cron。`drop` コレクション配下の全Drop商品を走査し、
+ * `draw_at` 経過済 + まだ抽選未実施のものについて executeDraw を呼ぶ。
+ *
+ * 多日抽選 (allocation_plan が複数日) の場合は、初回抽選後も
+ * day N が draw_at + (N-1) 日経過後に自動実行される。
+ *
+ * Vercel Cron は GETリクエストで `Authorization: Bearer ${CRON_SECRET}`
+ * ヘッダ付きで発火する想定。手動の /api/cron/draw とは別エンドポイント。
+ */
+
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { Prisma } from "@prisma/client";
+import type { LoaderFunctionArgs } from "react-router";
+import { unauthenticated } from "../shopify.server";
+import db from "../db.server";
+import { executeDraw } from "../lib/lottery-draw.server";
+import {
+  findNextUndrawnDay,
+  isDayReadyToDraw,
+} from "../lib/draw-pending.server";
+
+interface DropProductMeta {
+  id: string;
+  title: string;
+  drawAt: string | null;
+  allocationPlan: number[] | null;
+  dropNumber: number | null;
+}
+
+interface ProcessedEntry {
+  id: string;
+  title: string;
+  day: number;
+  drawn: number;
+  notified: number;
+}
+
+interface SkippedEntry {
+  id: string;
+  title: string;
+  reason: string;
+}
+
+interface ErrorEntry {
+  id: string;
+  title: string;
+  error: string;
+}
+
+function jsonResponse(
+  data: Record<string, unknown>,
+  status: number,
+): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function verifyCronSecret(request: Request): boolean {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) {
+    console.error("[draw-pending] CRON_SECRET is not configured");
+    return false;
+  }
+  const authHeader = request.headers.get("Authorization");
+  if (!authHeader?.startsWith("Bearer ")) return false;
+  const token = authHeader.slice(7);
+  const hmac = (data: string) =>
+    createHmac("sha256", "nk-cron").update(data).digest();
+  return timingSafeEqual(hmac(token), hmac(cronSecret));
+}
+
+/**
+ * Fetch all drop products from the `drop` collection with their
+ * draw_at / allocation_plan / drop_number metafields.
+ */
+async function fetchDropProducts(
+  admin: Awaited<ReturnType<typeof unauthenticated.admin>>["admin"],
+): Promise<DropProductMeta[]> {
+  const response = await admin.graphql(
+    `#graphql
+      query dropCollectionProducts {
+        collection(handle: "drop") {
+          products(first: 50) {
+            nodes {
+              id
+              title
+              drawAt: metafield(namespace: "nkf", key: "draw_at") { value }
+              allocationPlan: metafield(namespace: "nkf", key: "allocation_plan") { value }
+              dropNumber: metafield(namespace: "nkf", key: "drop_number") { value }
+            }
+          }
+        }
+      }`,
+  );
+
+  const json = await response.json();
+  const nodes = json.data?.collection?.products?.nodes ?? [];
+
+  return nodes.map((p: {
+    id: string;
+    title: string;
+    drawAt?: { value: string } | null;
+    allocationPlan?: { value: string } | null;
+    dropNumber?: { value: string } | null;
+  }) => {
+    let allocationPlan: number[] | null = null;
+    if (p.allocationPlan?.value) {
+      try {
+        const parsed = JSON.parse(p.allocationPlan.value);
+        if (
+          Array.isArray(parsed) &&
+          parsed.every(
+            (n) => typeof n === "number" && Number.isInteger(n) && n > 0,
+          )
+        ) {
+          allocationPlan = parsed;
+        }
+      } catch {
+        // 不正なJSONはスキップ
+      }
+    }
+    const dropNumberRaw = p.dropNumber?.value;
+    const dropNumber = dropNumberRaw ? parseInt(dropNumberRaw, 10) : NaN;
+
+    return {
+      id: p.id,
+      title: p.title,
+      drawAt: p.drawAt?.value ?? null,
+      allocationPlan,
+      dropNumber: Number.isNaN(dropNumber) ? null : dropNumber,
+    };
+  });
+}
+
+
+export const loader = async ({ request }: LoaderFunctionArgs) => {
+  if (!verifyCronSecret(request)) {
+    return jsonResponse({ ok: false, error: "UNAUTHORIZED" }, 401);
+  }
+
+  const summary = {
+    ok: true,
+    processed: [] as ProcessedEntry[],
+    skipped: [] as SkippedEntry[],
+    errors: [] as ErrorEntry[],
+  };
+
+  try {
+    const shopDomain =
+      process.env.SHOP_DOMAIN || "nose-knows.myshopify.com";
+    const { admin } = await unauthenticated.admin(shopDomain);
+
+    const products = await fetchDropProducts(admin);
+    const now = new Date();
+
+    for (const product of products) {
+      // draw_at 検証
+      if (!product.drawAt) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "no_draw_at",
+        });
+        continue;
+      }
+      const drawAt = new Date(product.drawAt);
+      if (Number.isNaN(drawAt.getTime())) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "invalid_draw_at",
+        });
+        continue;
+      }
+      if (drawAt.getTime() > now.getTime()) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "draw_at_not_passed",
+        });
+        continue;
+      }
+
+      // allocation_plan 検証
+      if (!product.allocationPlan || product.allocationPlan.length === 0) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "no_allocation_plan",
+        });
+        continue;
+      }
+
+      // 既存のLotteryDraw記録から、抽選済みのday一覧を取得
+      const drawnRecords = await db.lotteryDraw.findMany({
+        where: { dropId: product.id },
+        select: { day: true },
+      });
+      const drawnDays = new Set(drawnRecords.map((r) => r.day));
+
+      // 次に抽選すべきday (1から順に最初の未抽選)
+      const nextDay = findNextUndrawnDay(
+        drawnDays,
+        product.allocationPlan.length,
+      );
+
+      if (nextDay === null) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "all_days_drawn",
+        });
+        continue;
+      }
+
+      // 次のdayが実行可能な時刻に達しているか
+      if (!isDayReadyToDraw(drawAt, nextDay, now)) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: `too_early_for_day_${nextDay}`,
+        });
+        continue;
+      }
+
+      // 抽選実行
+      try {
+        const result = await executeDraw(admin, db, product.id, {
+          allocationPlan: product.allocationPlan,
+          day: nextDay,
+        });
+        summary.processed.push({
+          id: product.id,
+          title: product.title,
+          day: nextDay,
+          drawn: result.winnersSelected,
+          notified: result.notificationsSent,
+        });
+      } catch (error) {
+        // unique制約違反 = 並行実行で既に抽選された (冪等性保証)
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === "P2002"
+        ) {
+          summary.skipped.push({
+            id: product.id,
+            title: product.title,
+            reason: `already_drawn_concurrent_day_${nextDay}`,
+          });
+          continue;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(
+          `[draw-pending] Draw failed for ${product.id} day ${nextDay}: ${message}`,
+        );
+        summary.errors.push({
+          id: product.id,
+          title: product.title,
+          error: message,
+        });
+      }
+    }
+
+    return jsonResponse(summary, 200);
+  } catch (error) {
+    console.error("[draw-pending] Unexpected error:", error);
+    return jsonResponse({ ok: false, error: "INTERNAL_ERROR" }, 500);
+  }
+};

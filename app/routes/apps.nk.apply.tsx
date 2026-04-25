@@ -133,6 +133,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           product(id: $id) {
             id
             status
+            drawAt: metafield(namespace: "nkf", key: "draw_at") { value }
           }
         }`,
       {
@@ -141,8 +142,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     );
 
     const productJson = await productResponse.json();
-    if (!productJson.data?.product) {
+    const product = productJson.data?.product;
+    if (!product) {
       return jsonResponse({ ok: false, error: "INVALID_DROP" });
+    }
+
+    // draw_at が過去なら応募締切。timestampは date_time metafield → ISO 8601。
+    const drawAtValue: string | undefined = product.drawAt?.value;
+    if (drawAtValue) {
+      const drawAt = new Date(drawAtValue);
+      if (!Number.isNaN(drawAt.getTime()) && drawAt.getTime() <= Date.now()) {
+        return jsonResponse({ ok: false, error: "APPLY_CLOSED" });
+      }
     }
   } catch {
     return jsonResponse({ ok: false, error: "INVALID_DROP" });
