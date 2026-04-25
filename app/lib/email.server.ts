@@ -90,3 +90,52 @@ export function formatExpiresAtJst(expiresAt: Date): string {
   const minute = String(jst.getUTCMinutes()).padStart(2, "0");
   return `${year}-${month}-${day} ${hour}:${minute} JST`;
 }
+
+/** Arguments for sendWinnerNotificationEmail (subject/text builder側で構築済). */
+export interface SendWinnerNotificationEmailArgs {
+  /** Recipient email address. */
+  to: string;
+  /** Email subject (built by caller via builder function). */
+  subject: string;
+  /** Plain text body (built by caller via builder function). */
+  text: string;
+}
+
+/**
+ * Send a transactional email via Resend.
+ *
+ * Subject/body は呼出し側で組み立てて渡す。本関数は Resend 経由の
+ * 配信のみを担当（ハードコード化したテンプレを避けるため）。
+ *
+ * Resend / env が未設定なら `{ ok: false, error: "RESEND_NOT_CONFIGURED" }` を返す。
+ */
+export async function sendWinnerNotificationEmail(
+  args: SendWinnerNotificationEmailArgs,
+): Promise<SendStatusLinkEmailResult> {
+  const apiKey = process.env.RESEND_API_KEY;
+  const fromAddress = process.env.STATUS_LINK_FROM_EMAIL ?? DEFAULT_FROM_EMAIL;
+
+  if (!apiKey || apiKey.length === 0) {
+    return { ok: false, error: "RESEND_NOT_CONFIGURED" };
+  }
+
+  const resend = new Resend(apiKey);
+
+  try {
+    const { data, error } = await resend.emails.send({
+      from: `NOSE KNOWS <${fromAddress}>`,
+      to: args.to,
+      subject: args.subject,
+      text: args.text,
+    });
+
+    if (error) {
+      return { ok: false, error: error.message ?? "RESEND_SEND_FAILED" };
+    }
+
+    return { ok: true, id: data?.id };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "RESEND_SEND_FAILED";
+    return { ok: false, error: message };
+  }
+}

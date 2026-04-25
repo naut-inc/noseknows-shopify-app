@@ -9,11 +9,22 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+
+// Resend 連携 (ENABLED顧客向け Mail+LINE デュアル配信) は外部API依存のため、
+// テストでは email.server をモックして Resend 呼び出しを差し替える。
+// デフォルトは「成功 (sent)」、個別テストで `vi.mocked(...).mockResolvedValueOnce(...)` で失敗動作を上書きする。
+vi.mock("../../app/lib/email.server", () => ({
+  sendWinnerNotificationEmail: vi
+    .fn()
+    .mockResolvedValue({ ok: true, id: "mock-email-id" }),
+}));
+
 import {
   sendWinnerNotifications,
   sendAccountInviteEmail,
   type WinnerForNotification,
 } from "../../app/lib/winner-notification.server";
+import { sendWinnerNotificationEmail } from "../../app/lib/email.server";
 
 // ---------------------------------------------------------------------------
 // Mock helpers
@@ -155,6 +166,12 @@ describe("sendWinnerNotifications", () => {
   beforeEach(() => {
     admin = mockAdmin();
     db = mockDb();
+    // Resend mock を成功にリセット (個別テストで mockResolvedValueOnce で上書き可)
+    vi.mocked(sendWinnerNotificationEmail).mockReset();
+    vi.mocked(sendWinnerNotificationEmail).mockResolvedValue({
+      ok: true,
+      id: "mock-email-id",
+    });
   });
 
   // UT-1: DISABLED顧客にinvite送信
@@ -183,8 +200,8 @@ describe("sendWinnerNotifications", () => {
     expect(logData.customerState).toBe("DISABLED");
   });
 
-  // UT-2: ENABLED顧客がスキップされること
-  it("UT-2: should skip ENABLED customers", async () => {
+  // UT-2: ENABLED顧客には Resend 経由の当選メールが送られる (mock成功)
+  it("UT-2: should send Resend winner email to ENABLED customers", async () => {
     const winners = [makeWinner({ idx: 1, state: "ENABLED" })];
     const result = await sendWinnerNotifications(
       admin as never,
@@ -192,16 +209,26 @@ describe("sendWinnerNotifications", () => {
       winners,
     );
 
-    expect(result.sent).toBe(0);
+    expect(result.sent).toBe(1);
     expect(result.failed).toBe(0);
-    expect(result.skipped).toBe(1);
-    // GraphQL mutationは呼ばれない
-    expect(admin.graphql).not.toHaveBeenCalled();
+    expect(result.skipped).toBe(0);
 
-    // NotificationLogには"skipped"で記録
+    // Resend が呼ばれていること (subject/text は builder で構築されたもの)
+    expect(sendWinnerNotificationEmail).toHaveBeenCalledTimes(1);
+    expect(sendWinnerNotificationEmail).toHaveBeenCalledWith({
+      to: "user1@example.com",
+      subject: expect.stringContaining("当選"),
+      text: expect.stringContaining("当選"),
+    });
+
+    // Shopify accountInvite mutation は呼ばれない
+    const inviteCalls = admin.graphql.mock.calls.filter((c) =>
+      String(c[0]).includes("customerSendAccountInviteEmail"),
+    );
+    expect(inviteCalls).toHaveLength(0);
+
     const logData = db.notificationLog.create.mock.calls[0][0].data;
-    expect(logData.notificationType).toBe("manual_required");
-    expect(logData.status).toBe("skipped");
+    expect(logData.status).toBe("sent");
     expect(logData.customerState).toBe("ENABLED");
   });
 
@@ -251,8 +278,9 @@ describe("sendWinnerNotifications", () => {
     expect(logData.errorMessage).toContain("Rate limit exceeded");
   });
 
-  // UT-5: 混在ケース: DISABLED 3名 + ENABLED 2名
-  it("UT-5: should handle mixed states - 3 DISABLED + 2 ENABLED", async () => {
+  // UT-5: 混在ケース: DISABLED 3名 (Shopify invite) + ENABLED 2名 (Resend)
+  // Mail+LINE デュアル配信化により、ENABLED 2名にも Resend 経由でメール送信される
+  it("UT-5: should handle mixed states - 3 DISABLED (invite) + 2 ENABLED (Resend)", async () => {
     const winners = [
       makeWinner({ idx: 1, state: "DISABLED" }),
       makeWinner({ idx: 2, state: "DISABLED" }),
@@ -267,20 +295,26 @@ describe("sendWinnerNotifications", () => {
       winners,
     );
 
-    expect(result.sent).toBe(3);
+    // 全5名にメールが届く
+    expect(result.sent).toBe(5);
     expect(result.failed).toBe(0);
-    expect(result.skipped).toBe(2);
-    // Invite送信はDISABLED 3名分のみ
+    expect(result.skipped).toBe(0);
+
+    // Invite 送信は DISABLED 3名分
     const inviteCalls = admin.graphql.mock.calls.filter((c) =>
       String(c[0]).includes("customerSendAccountInviteEmail"),
     );
     expect(inviteCalls).toHaveLength(3);
-    // 全5名分のNotificationLogが作成される
+
+    // Resend 送信は ENABLED 2名分
+    expect(sendWinnerNotificationEmail).toHaveBeenCalledTimes(2);
+
+    // 全5名分の NotificationLog が作成される
     expect(db.notificationLog.create).toHaveBeenCalledTimes(5);
   });
 
-  // DECLINED顧客もスキップされること
-  it("should skip DECLINED customers", async () => {
+  // DECLINED顧客はメール送信ルートが無いためスキップされる
+  it("should skip DECLINED customers (no email channel matches)", async () => {
     const winners = [makeWinner({ idx: 1, state: "DECLINED" })];
     const result = await sendWinnerNotifications(
       admin as never,
@@ -291,7 +325,12 @@ describe("sendWinnerNotifications", () => {
     expect(result.sent).toBe(0);
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(1);
-    expect(admin.graphql).not.toHaveBeenCalled();
+    // accountInvite mutation も Resend も呼ばれない
+    const inviteCalls = admin.graphql.mock.calls.filter((c) =>
+      String(c[0]).includes("customerSendAccountInviteEmail"),
+    );
+    expect(inviteCalls).toHaveLength(0);
+    expect(sendWinnerNotificationEmail).not.toHaveBeenCalled();
   });
 
   // 空配列の場合
