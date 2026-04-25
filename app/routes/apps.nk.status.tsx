@@ -8,10 +8,12 @@ import type { LotteryApplyRecord, PurchaseRight } from "../lib/types.server";
 import {
   extractRelevantDropId,
   fetchDropInfo,
+  fetchPurchaseHistory,
   parseCustomerFields,
   type CurrentDropInfo,
   type CustomerStatusResult,
   type NotificationLogEntry,
+  type PurchaseHistoryEntry,
 } from "../lib/status-view.server";
 
 /** JSON response helper */
@@ -54,6 +56,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     notification_log: [] as NotificationLogEntry[],
     draw_at: null as string | null,
     current_drop: null as CurrentDropInfo | null,
+    purchase_history: [] as PurchaseHistoryEntry[],
   };
 
   if (!loggedInCustomerId) {
@@ -104,9 +107,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     });
 
     const relevantDropId = extractRelevantDropId(state);
-    const dropInfo = relevantDropId
-      ? await fetchDropInfo(admin, relevantDropId)
-      : { drawAt: null, currentDrop: null };
+    // 現在のDrop情報と購入履歴を並列で取得（履歴が空なら fetch自体スキップ）
+    const [dropInfo, purchaseHistory] = await Promise.all([
+      relevantDropId
+        ? fetchDropInfo(admin, relevantDropId)
+        : Promise.resolve({ drawAt: null, currentDrop: null }),
+      fetchPurchaseHistory(admin, parsed.purchasedDropIds),
+    ]);
 
     return jsonResponse({
       ok: true,
@@ -122,6 +129,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       notification_log: parsed.notificationLog,
       draw_at: dropInfo.drawAt,
       current_drop: dropInfo.currentDrop,
+      purchase_history: purchaseHistory,
     });
   } catch (error) {
     console.error("Status query error:", error);

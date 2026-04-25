@@ -95,6 +95,74 @@ export async function fetchDropInfo(
   }
 }
 
+/** A single entry in the customer's purchase history. */
+export interface PurchaseHistoryEntry {
+  drop_id: string;
+  number: number | null;
+  title: string;
+  handle: string;
+  /** featured image URL (medium size) for compact display in member page */
+  image: string | null;
+}
+
+/**
+ * Fetch product info (title, handle, drop_number, featured image) for the
+ * customer's full list of purchased drops, in one bulk GraphQL query.
+ *
+ * Returns the entries in the same order as `productIds`, skipping any
+ * product that no longer exists. Member ページの購入履歴セクション用 (fb #8)。
+ */
+export async function fetchPurchaseHistory(
+  admin: AdminGraphQL,
+  productIds: string[],
+): Promise<PurchaseHistoryEntry[]> {
+  if (productIds.length === 0) return [];
+  try {
+    const response = await admin.graphql(
+      `#graphql
+        query purchaseHistory($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            __typename
+            ... on Product {
+              id
+              title
+              handle
+              dropNumber: metafield(namespace: "nkf", key: "drop_number") { value }
+              featuredImage { url(transform: { maxWidth: 400, maxHeight: 400 }) }
+            }
+          }
+        }`,
+      { variables: { ids: productIds } },
+    );
+    const json = await response.json();
+    const nodes: Array<{
+      __typename: string;
+      id?: string;
+      title?: string;
+      handle?: string;
+      dropNumber?: { value: string } | null;
+      featuredImage?: { url: string } | null;
+    }> = json.data?.nodes ?? [];
+
+    const entries: PurchaseHistoryEntry[] = [];
+    for (const node of nodes) {
+      if (!node || node.__typename !== "Product" || !node.id) continue;
+      const numStr = node.dropNumber?.value;
+      const parsed = numStr ? parseInt(numStr, 10) : NaN;
+      entries.push({
+        drop_id: node.id,
+        number: Number.isNaN(parsed) ? null : parsed,
+        title: node.title ?? "",
+        handle: node.handle ?? "",
+        image: node.featuredImage?.url ?? null,
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
 /** Parsed metafields, ready to feed into `determineMemberState`. */
 export interface ParsedCustomerFields {
   tags: string[];
