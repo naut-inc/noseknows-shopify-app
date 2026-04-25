@@ -91,18 +91,23 @@ export function formatExpiresAtJst(expiresAt: Date): string {
   return `${year}-${month}-${day} ${hour}:${minute} JST`;
 }
 
-/** Arguments for sendWinnerNotificationEmail. */
+/** Arguments for sendWinnerNotificationEmail (subject/text builder側で構築済). */
 export interface SendWinnerNotificationEmailArgs {
   /** Recipient email address. */
   to: string;
-  /** Customer-facing domain (例: noseknows.jp) */
-  storeDomain: string;
+  /** Email subject (built by caller via builder function). */
+  subject: string;
+  /** Plain text body (built by caller via builder function). */
+  text: string;
 }
 
 /**
- * Send a winner notification email via Resend (for ENABLED customers
- * who already have an account; new customers receive Shopify's standard
- * account invite email instead).
+ * Send a transactional email via Resend.
+ *
+ * Subject/body は呼出し側で組み立てて渡す。本関数は Resend 経由の
+ * 配信のみを担当（ハードコード化したテンプレを避けるため）。
+ *
+ * Resend / env が未設定なら `{ ok: false, error: "RESEND_NOT_CONFIGURED" }` を返す。
  */
 export async function sendWinnerNotificationEmail(
   args: SendWinnerNotificationEmailArgs,
@@ -120,20 +125,8 @@ export async function sendWinnerNotificationEmail(
     const { data, error } = await resend.emails.send({
       from: `NOSE KNOWS <${fromAddress}>`,
       to: args.to,
-      subject: "NOSE KNOWS - 当選のお知らせ",
-      text: [
-        "NOSE KNOWS",
-        "",
-        "当選のお知らせ",
-        "ご購入いただける状態になりました。",
-        "購入期限: 24時間以内",
-        "",
-        "以下のリンクからログインしてお進みください。",
-        `https://${args.storeDomain}/account/login`,
-        "",
-        "メンバーページから状態を確認できます。",
-        `https://${args.storeDomain}/pages/member`,
-      ].join("\n"),
+      subject: args.subject,
+      text: args.text,
     });
 
     if (error) {

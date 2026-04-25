@@ -26,6 +26,17 @@ import {
   type NotificationLogEntry,
 } from "./notification-log.server";
 import { sendWinnerNotificationEmail } from "./email.server";
+import {
+  buildAccountInviteContent,
+  buildWinnerEmailContent,
+} from "./notification-templates.server";
+
+/**
+ * Purchase deadline window after winning (hours).
+ * 24h はビジネスルール (cart-validation の expires_at と整合)。
+ * Drop運用で長さを変えるなら env 化する。
+ */
+const PURCHASE_WINDOW_HOURS = 24;
 
 export interface NotificationResult {
   sent: number;
@@ -50,6 +61,7 @@ export async function sendAccountInviteEmail(
   admin: AdminGraphQL,
   customerId: string,
 ): Promise<void> {
+  const invite = buildAccountInviteContent(PURCHASE_WINDOW_HOURS);
   const response = await admin.graphql(
     `#graphql
       mutation CustomerSendAccountInviteEmail($customerId: ID!, $email: EmailInput) {
@@ -62,13 +74,8 @@ export async function sendAccountInviteEmail(
       variables: {
         customerId,
         email: {
-          subject: "NOSE KNOWS 当選のお知らせ",
-          customMessage: [
-            "ご購入いただける状態になりました。",
-            "購入期限: 24時間以内",
-            "",
-            "以下のリンクからお進みください。",
-          ].join("\n"),
+          subject: invite.subject,
+          customMessage: invite.customMessage,
         },
       },
     },
@@ -149,9 +156,11 @@ async function notifyOne(
       );
     }
   } else if (winner.state === "ENABLED") {
+    const content = buildWinnerEmailContent(storeDomain, PURCHASE_WINDOW_HOURS);
     const result = await sendWinnerNotificationEmail({
       to: winner.email,
-      storeDomain,
+      subject: content.subject,
+      text: content.text,
     });
     if (result.ok) {
       emailOutcome = "sent";

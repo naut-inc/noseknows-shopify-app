@@ -213,11 +213,12 @@ describe("sendWinnerNotifications", () => {
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(0);
 
-    // Resend が呼ばれていること
+    // Resend が呼ばれていること (subject/text は builder で構築されたもの)
     expect(sendWinnerNotificationEmail).toHaveBeenCalledTimes(1);
     expect(sendWinnerNotificationEmail).toHaveBeenCalledWith({
       to: "user1@example.com",
-      storeDomain: expect.any(String),
+      subject: expect.stringContaining("当選"),
+      text: expect.stringContaining("当選"),
     });
 
     // Shopify accountInvite mutation は呼ばれない
