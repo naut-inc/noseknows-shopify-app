@@ -56,7 +56,13 @@ function jsonResponse(
 ): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      // GETエンドポイントだが副作用 (抽選実行) を持つため、CDN/ブラウザの
+      // キャッシュやプリフェッチを抑止する。Vercel Cron からの呼び出しは
+      // この影響を受けないが、誤って手動アクセスされた場合の保険。
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -82,6 +88,9 @@ async function fetchDropProducts(
   admin: Awaited<ReturnType<typeof unauthenticated.admin>>["admin"],
 ): Promise<DropProductMeta[]> {
   const response = await admin.graphql(
+    // 50件上限。NOSE KNOWSは月1〜2件のDropのため当面十分だが、累積した
+    // アーカイブDropを除外したくなったら status="ACTIVE" フィルタや
+    // カーソルベースのページネーションへの切り替えを検討する。
     `#graphql
       query dropCollectionProducts {
         collection(handle: "drop") {
@@ -218,7 +227,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         continue;
       }
 
-      // 次のdayが実行可能な時刻に達しているか
+      // 次のdayが実行可能な時刻に達しているか。
+      // day=1 は上の `drawAt > now` ガードで保証済み。
+      // day>=2 は draw_at + (day-1)*24h を過ぎているかをここで確認する。
       if (!isDayReadyToDraw(drawAt, nextDay, now)) {
         summary.skipped.push({
           id: product.id,

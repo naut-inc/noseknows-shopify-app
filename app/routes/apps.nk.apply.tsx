@@ -147,13 +147,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return jsonResponse({ ok: false, error: "INVALID_DROP" });
     }
 
-    // draw_at が過去なら応募締切。timestampは date_time metafield → ISO 8601。
+    // 商品ステータスが ACTIVE 以外 (DRAFT / ARCHIVED) は応募不可。
+    if (product.status !== "ACTIVE") {
+      return jsonResponse({ ok: false, error: "INVALID_DROP" });
+    }
+
+    // draw_at は Drop商品の必須フィールド扱い。未設定はメタフィールド未設定の不備とみなす。
     const drawAtValue: string | undefined = product.drawAt?.value;
-    if (drawAtValue) {
-      const drawAt = new Date(drawAtValue);
-      if (!Number.isNaN(drawAt.getTime()) && drawAt.getTime() <= Date.now()) {
-        return jsonResponse({ ok: false, error: "APPLY_CLOSED" });
-      }
+    if (!drawAtValue) {
+      return jsonResponse({ ok: false, error: "INVALID_DROP" });
+    }
+
+    // draw_at が過去なら応募締切。date_time metafield → ISO 8601。
+    const drawAt = new Date(drawAtValue);
+    if (Number.isNaN(drawAt.getTime())) {
+      return jsonResponse({ ok: false, error: "INVALID_DROP" });
+    }
+    if (drawAt.getTime() <= Date.now()) {
+      return jsonResponse({ ok: false, error: "APPLY_CLOSED" });
     }
   } catch {
     return jsonResponse({ ok: false, error: "INVALID_DROP" });
