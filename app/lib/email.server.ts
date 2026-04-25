@@ -90,3 +90,59 @@ export function formatExpiresAtJst(expiresAt: Date): string {
   const minute = String(jst.getUTCMinutes()).padStart(2, "0");
   return `${year}-${month}-${day} ${hour}:${minute} JST`;
 }
+
+/** Arguments for sendWinnerNotificationEmail. */
+export interface SendWinnerNotificationEmailArgs {
+  /** Recipient email address. */
+  to: string;
+  /** Customer-facing domain (例: noseknows.jp) */
+  storeDomain: string;
+}
+
+/**
+ * Send a winner notification email via Resend (for ENABLED customers
+ * who already have an account; new customers receive Shopify's standard
+ * account invite email instead).
+ */
+export async function sendWinnerNotificationEmail(
+  args: SendWinnerNotificationEmailArgs,
+): Promise<SendStatusLinkEmailResult> {
+  const apiKey = process.env.RESEND_API_KEY;
+  const fromAddress = process.env.STATUS_LINK_FROM_EMAIL ?? DEFAULT_FROM_EMAIL;
+
+  if (!apiKey || apiKey.length === 0) {
+    return { ok: false, error: "RESEND_NOT_CONFIGURED" };
+  }
+
+  const resend = new Resend(apiKey);
+
+  try {
+    const { data, error } = await resend.emails.send({
+      from: `NOSE KNOWS <${fromAddress}>`,
+      to: args.to,
+      subject: "NOSE KNOWS - 当選のお知らせ",
+      text: [
+        "NOSE KNOWS",
+        "",
+        "当選のお知らせ",
+        "ご購入いただける状態になりました。",
+        "購入期限: 24時間以内",
+        "",
+        "以下のリンクからログインしてお進みください。",
+        `https://${args.storeDomain}/account/login`,
+        "",
+        "メンバーページから状態を確認できます。",
+        `https://${args.storeDomain}/pages/member`,
+      ].join("\n"),
+    });
+
+    if (error) {
+      return { ok: false, error: error.message ?? "RESEND_SEND_FAILED" };
+    }
+
+    return { ok: true, id: data?.id };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "RESEND_SEND_FAILED";
+    return { ok: false, error: message };
+  }
+}
