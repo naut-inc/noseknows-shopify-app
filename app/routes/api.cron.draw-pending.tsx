@@ -91,9 +91,12 @@ async function fetchDropProducts(
     // 50件上限。NOSE KNOWSは月1〜2件のDropのため当面十分だが、累積した
     // アーカイブDropを除外したくなったら status="ACTIVE" フィルタや
     // カーソルベースのページネーションへの切り替えを検討する。
+    //
+    // Admin API 2024-10で Query.collection(handle:) は削除された。
+    // collectionByHandle が handle 取得用の正規ルート。
     `#graphql
       query dropCollectionProducts {
-        collection(handle: "drop") {
+        collectionByHandle(handle: "drop") {
           products(first: 50) {
             nodes {
               id
@@ -108,7 +111,7 @@ async function fetchDropProducts(
   );
 
   const json = await response.json();
-  const nodes = json.data?.collection?.products?.nodes ?? [];
+  const nodes = json.data?.collectionByHandle?.products?.nodes ?? [];
 
   return nodes.map((p: {
     id: string;
