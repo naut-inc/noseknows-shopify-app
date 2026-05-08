@@ -2,7 +2,7 @@
 
 client_id = "c3793dec7ed0befb5dbe251543e25a00"
 name = "noseknows-app"
-application_url = "https://noseknows-shopify-app.vercel.app"
+application_url = "https://noseknows-shopify-app-phi.vercel.app"
 embedded = true
 
 [build]
@@ -28,9 +28,9 @@ api_version = "2026-04"
 scopes = "write_products,read_customers,write_customers,read_orders"
 
 [app_proxy]
-url = "https://noseknows-shopify-app.vercel.app/apps/nk"
+url = "https://noseknows-shopify-app-phi.vercel.app/apps/nk"
 prefix = "apps"
 subpath = "nk"
 
 [auth]
-redirect_urls = [ "https://noseknows-shopify-app.vercel.app/api/auth" ]
+redirect_urls = [ "https://noseknows-shopify-app-phi.vercel.app/api/auth" ]

@@ -22,7 +22,7 @@
  */
 import { describe, expect, it, beforeAll } from "vitest";
 
-const PROD_BASE_URL = "https://noseknows-shopify-app.vercel.app";
+const PROD_BASE_URL = "https://noseknows-shopify-app-phi.vercel.app";
 const CRON_SECRET = process.env.CRON_SECRET;
 
 describe("Production smoke tests", () => {
