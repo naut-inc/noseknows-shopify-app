@@ -6,8 +6,8 @@
  *
  * 判定優先度（上から順）:
  * 1. LOCKED:     permanent_ban = true
- * 2. PENALTY:    penalty_until > now
- * 3. ACTIVE:     purchase_right.expires_at > now (購入可能期間中を優先)
+ * 2. ACTIVE:     purchase_right.expires_at > now (別Dropのpenaltyより優先)
+ * 3. PENALTY:    penalty_until > now
  * 4. PURCHASED:  purchased_drop_ids の最新Drop
  * 5. WON:        lottery_applies[].status = "won"
  * 6. APPLIED:    lottery_applies[].status = "pending"
@@ -52,15 +52,7 @@ export function determineMemberState(input: MemberStateInput): MemberState {
     return { kind: "LOCKED", reason: "permanent_ban" };
   }
 
-  // 2. PENALTY: ペナルティ期間中
-  if (input.penaltyUntil) {
-    const until = new Date(input.penaltyUntil);
-    if (!Number.isNaN(until.getTime()) && until > now) {
-      return { kind: "PENALTY", until: input.penaltyUntil };
-    }
-  }
-
-  // 3. ACTIVE: 購入権が有効期限内（PURCHASEDより優先。期限切れ時は次の4で PURCHASED に確定）
+  // 2. ACTIVE: another Drop's valid right must survive an older Drop penalty.
   if (input.purchaseRight) {
     const expires = new Date(input.purchaseRight.expires_at);
     if (!Number.isNaN(expires.getTime()) && expires > now) {
@@ -69,6 +61,14 @@ export function determineMemberState(input: MemberStateInput): MemberState {
         dropId: input.purchaseRight.drop_id,
         expiresAt: input.purchaseRight.expires_at,
       };
+    }
+  }
+
+  // 3. PENALTY: ペナルティ期間中
+  if (input.penaltyUntil) {
+    const until = new Date(input.penaltyUntil);
+    if (!Number.isNaN(until.getTime()) && until > now) {
+      return { kind: "PENALTY", until: input.penaltyUntil };
     }
   }
 

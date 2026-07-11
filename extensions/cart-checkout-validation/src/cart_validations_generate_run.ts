@@ -8,7 +8,9 @@
  */
 interface PurchaseRight {
   drop_id: string;
+  entitlement_id?: string;
   expires_at: string;
+  expires_on?: string;
   quota: number;
 }
 
@@ -24,13 +26,6 @@ interface ValidationError {
  * Metafield node shape from the input query.
  */
 interface MetafieldNode {
-  value: string;
-}
-
-/**
- * Cart attribute node shape from the input query.
- */
-interface AttributeNode {
   value: string;
 }
 
@@ -69,12 +64,12 @@ interface Localization {
  * Full input shape for the Cart Validation Function.
  */
 export interface CartValidationsGenerateRunInput {
+  shop: { localTime: { date: string } };
   localization: Localization;
   cart: {
     buyerIdentity: {
       customer: Customer | null;
     };
-    currentTimestamp: AttributeNode | null;
     lines: CartLine[];
   };
 }
@@ -98,16 +93,16 @@ const MESSAGES: Record<string, Record<string, string>> = {
   ja: {
     no_right:
       "このアイテムの購入権限がありません。抽選に当選した方のみ購入できます。",
-    expired: "購入権限の有効期限が切れています。",
     wrong_product: "このアイテムはあなたの購入権限の対象外です。",
     quota: "購入可能な数量を超えています。",
+    expired: "購入期限が終了しています。",
   },
   en: {
     no_right:
       "You do not have permission to purchase this item. Only lottery winners can purchase.",
-    expired: "Your purchase right has expired.",
     wrong_product: "This item is not covered by your purchase right.",
     quota: "You have exceeded the purchase quantity limit.",
+    expired: "Your purchase window has expired.",
   },
 };
 
@@ -141,25 +136,25 @@ function buildResult(errors: ValidationError[]): CartValidationsGenerateRunResul
 
 /**
  * Parse and validate the purchase_right metafield JSON.
- * Returns null if parsing fails or the shape is invalid.
+ * Supports both the legacy single object and the current array format.
  */
-function parsePurchaseRight(raw: string): PurchaseRight | null {
+function parsePurchaseRights(raw: string): PurchaseRight[] {
   try {
-    const parsed = JSON.parse(raw);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      typeof parsed.drop_id === "string" &&
-      typeof parsed.expires_at === "string" &&
-      typeof parsed.quota === "number" &&
-      Number.isInteger(parsed.quota) &&
-      parsed.quota > 0
-    ) {
-      return parsed as PurchaseRight;
-    }
-    return null;
+    const parsed: unknown = JSON.parse(raw);
+    const values = Array.isArray(parsed) ? parsed : [parsed];
+    return values.filter((value): value is PurchaseRight => {
+      if (!value || typeof value !== "object") return false;
+      const right = value as Partial<PurchaseRight>;
+      return (
+        typeof right.drop_id === "string" &&
+        typeof right.expires_at === "string" &&
+        typeof right.quota === "number" &&
+        Number.isInteger(right.quota) &&
+        right.quota > 0
+      );
+    });
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -175,9 +170,10 @@ function parsePurchaseRight(raw: string): PurchaseRight | null {
  * 1. Guest checkout (no customer) -> block
  * 2. No purchase_right metafield -> block
  * 3. Invalid purchase_right JSON -> block
- * 4. Expired purchase_right -> block
- * 5. Quota exceeded -> block
- * 6. Product mismatch (drop_id) -> block
+ * Exact expiry is removed by the authenticated reconcile cron; Shopify's
+ * trusted local date provides a fail-safe without browser-controlled time.
+ * 4. Quota exceeded -> block
+ * 5. Product mismatch (drop_id) -> block
  */
 export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInput): CartValidationsGenerateRunResult {
   const locale = input.localization?.language?.isoCode?.toLowerCase() ?? "en";
@@ -209,8 +205,8 @@ export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInpu
   }
 
   // Case 3: JSONパース失敗 or 不正なフォーマット
-  const purchaseRight = parsePurchaseRight(purchaseRightRaw);
-  if (!purchaseRight) {
+  const purchaseRights = parsePurchaseRights(purchaseRightRaw);
+  if (purchaseRights.length === 0) {
     errors.push({
       message: msg(locale, "no_right"),
       target: "$.cart",
@@ -218,35 +214,37 @@ export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInpu
     return buildResult(errors);
   }
 
-  // Case 4: 期限切れチェック（cart attributeから現在時刻を取得）
-  // _nk_nowがない場合は期限チェックをスキップ（Reconcile cronで失効処理するため二重防御不要）
-  const nowRaw = input.cart.currentTimestamp?.value;
-  if (nowRaw && purchaseRight.expires_at) {
-    if (nowRaw > purchaseRight.expires_at) {
-      errors.push({
-        message: msg(locale, "expired"),
-        target: "$.cart",
-      });
-      return buildResult(errors);
-    }
-  }
-
-  // Case 5: 数量チェック（quota超過）
-  const totalQuantity = input.cart.lines.reduce(
-    (sum: number, line: CartLine) => sum + line.quantity,
-    0,
+  // Exact expiry is enforced by the server cron. Shopify's trusted local date
+  // is a fail-safe: a stalled cron cannot leave a right valid indefinitely.
+  const shopDate = input.shop.localTime.date;
+  const unexpiredRights = purchaseRights.filter((right) =>
+    right.expires_on ? shopDate <= right.expires_on : true,
   );
-  if (totalQuantity > (purchaseRight.quota ?? 1)) {
+  if (unexpiredRights.length === 0) {
     errors.push({
-      message: msg(locale, "quota"),
+      message: msg(locale, "expired"),
       target: "$.cart",
     });
     return buildResult(errors);
   }
 
-  // Case 6: 商品照合（drop_idとカート内商品の一致チェック）
+  const productIds = new Set(
+    input.cart.lines.map((line) => line.merchandise.product?.id ?? ""),
+  );
+  if (productIds.size !== 1 || productIds.has("")) {
+    errors.push({
+      message: msg(locale, "wrong_product"),
+      target: "$.cart",
+    });
+    return buildResult(errors);
+  }
+
+  // Case 4: 商品ごとに有効な購入権が必要。
   const hasWrongProduct = input.cart.lines.some(
-    (line) => line.merchandise.product?.id !== purchaseRight.drop_id,
+    (line) =>
+      !unexpiredRights.some(
+        (right) => right.drop_id === line.merchandise.product?.id,
+      ),
   );
   if (hasWrongProduct) {
     errors.push({
@@ -254,6 +252,20 @@ export function cartValidationsGenerateRun(input: CartValidationsGenerateRunInpu
       target: "$.cart",
     });
     return buildResult(errors);
+  }
+
+  // Case 5: Dropごとにquotaを検証する。
+  for (const right of unexpiredRights) {
+    const quantity = input.cart.lines
+      .filter((line) => line.merchandise.product?.id === right.drop_id)
+      .reduce((sum, line) => sum + line.quantity, 0);
+    if (quantity > right.quota) {
+      errors.push({
+        message: msg(locale, "quota"),
+        target: "$.cart",
+      });
+      return buildResult(errors);
+    }
   }
 
   // 全チェック通過

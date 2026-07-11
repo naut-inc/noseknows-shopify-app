@@ -35,26 +35,91 @@ model Session {
 
 model LotteryApply {
   id                String   @id @default(cuid())
-  shopifyCustomerId String
+  shopifyCustomerId String?
   email             String
   dropId            String
   status            String   @default("pending")
   appliedAt         DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+  drawId             String?
+  wonAt              DateTime?
+  selectionCommittedAt DateTime?
+  purchaseExpiresAt  DateTime?
+  weightTarget       Int?
+  weightDelta        Int?
+  processingAttempts Int      @default(0)
+  applicationLeaseToken String?
+  applicationLeaseUntil DateTime?
+  notificationStatus String?
+  notificationReadyAt DateTime?
+  lastError          String?
+  draw               LotteryDraw? @relation(fields: [drawId], references: [id], onDelete: SetNull)
+  backfillSource      BackfillJob? @relation("BackfillSource")
+  backfillReplacement BackfillJob? @relation("BackfillReplacement")
 
   @@unique([email, dropId])
+  @@unique([shopifyCustomerId, dropId])
   @@index([shopifyCustomerId])
   @@index([dropId, status])
+  @@index([drawId, status])
+  @@index([drawId, selectionCommittedAt])
+  @@index([status, purchaseExpiresAt])
+  @@index([status, applicationLeaseUntil])
+}
+
+// A durable vacancy created when a winner expires. The replacement is fixed
+// before Shopify is updated so retries cannot allocate the same slot twice.
+model BackfillJob {
+  id                       String   @id @default(cuid())
+  sourceApplicationId      String   @unique
+  replacementApplicationId String?  @unique
+  drawId                   String
+  dropId                   String
+  status                   String   @default("pending")
+  attemptCount             Int      @default(0)
+  revocationAttemptCount   Int      @default(0)
+  leaseToken               String?
+  leaseUntil               DateTime?
+  lastError                String?
+  randomSeed               String?
+  eligibleSnapshotHash     String?
+  replacementNotificationState String @default("not_ready")
+  replacementNotificationToken String?
+  replacementNotificationCommittedAt DateTime?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @default(now()) @updatedAt
+  completedAt              DateTime?
+  sourceApplication        LotteryApply @relation("BackfillSource", fields: [sourceApplicationId], references: [id], onDelete: Cascade)
+  replacementApplication   LotteryApply? @relation("BackfillReplacement", fields: [replacementApplicationId], references: [id], onDelete: SetNull)
+  draw                     LotteryDraw @relation(fields: [drawId], references: [id], onDelete: Cascade)
+
+  @@index([dropId, status])
+  @@index([drawId, status])
+  @@index([status, leaseUntil])
 }
 
 model LotteryDraw {
   id              String   @id @default(cuid())
   dropId          String
   day             Int      @default(1)
+  isFinalDay      Boolean  @default(true)
   quotaRequested  Int
   winnersSelected Int
   totalApplicants Int
   status          String   @default("completed")
   drawnAt         DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+  completedAt     DateTime?
+  leaseToken      String?
+  leaseUntil      DateTime?
+  lastError       String?
+  algorithmVersion String   @default("weighted-v2")
+  randomSeed       String?
+  eligibleSnapshotHash String?
+  selectionFinalizedAt DateTime?
+  initialSelectionCount Int      @default(0)
+  applies         LotteryApply[]
+  backfillJobs    BackfillJob[]
 
   @@unique([dropId, day])
   @@index([status])
@@ -86,15 +151,126 @@ model NotificationLog {
   @@index([status])
 }
 
+model NotificationAttempt {
+  id                String   @id @default(cuid())
+  eventKey          String   @unique
+  shopifyCustomerId String
+  email             String
+  dropId            String
+  drawId            String?
+  channel           String
+  status            String   @default("pending")
+  providerKey       String
+  attemptCount      Int      @default(0)
+  lastError         String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+  sentAt            DateTime?
+
+  @@index([status, updatedAt])
+  @@index([shopifyCustomerId, dropId])
+}
+
 // 購入記録（webhook冪等性保証 + 監査ログ）
 model PurchaseRecord {
   id                String   @id @default(cuid())
   shopifyCustomerId String
   shopifyOrderId    String   @unique
+  entitlementId     String?  @unique
   email             String
   dropId            String
   purchasedAt       DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+  status            String   @default("processing")
+  fragment          String?
+  weightBonus       Int?
+  targetWeight      Int?
+  attemptCount      Int      @default(0)
+  penaltyCleanupRequired Boolean @default(false)
+  penaltyReconciledAt DateTime?
+  completedAt       DateTime?
+  lastError         String?
 
   @@index([shopifyCustomerId])
   @@index([dropId])
+  @@index([status])
+}
+
+model PaidOrderFact {
+  id                String   @id @default(cuid())
+  shop              String
+  shopifyOrderId    String   @unique
+  shopifyCustomerId String
+  productIds        Json
+  status            String   @default("pending")
+  receivedAt        DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+
+  @@index([shopifyCustomerId, status])
+}
+
+model ManualReview {
+  id                String   @id @default(cuid())
+  eventKey          String   @unique
+  kind              String
+  severity          String   @default("high")
+  status            String   @default("open")
+  shopifyCustomerId String?
+  shopifyOrderId    String?
+  dropId            String?
+  details           Json
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+  resolvedAt        DateTime?
+
+  @@index([status, createdAt])
+}
+
+// DB-owned baseline for serializing purchase history and weight projection.
+// PurchaseRecord is the append-only, order-unique weight event ledger.
+model CustomerCommerceState {
+  shopifyCustomerId      String   @id
+  baseWeight             Int
+  legacyPurchasedDropIds Json     @default("[]")
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @default(now()) @updatedAt
+}
+
+model WeightEvent {
+  id                String   @id @default(cuid())
+  eventKey          String   @unique
+  shopifyCustomerId String
+  delta             Int
+  kind              String
+  createdAt         DateTime @default(now())
+
+  @@index([shopifyCustomerId, createdAt])
+}
+
+// LINEアカウントとShopify顧客を1:1で紐付け、抽選ウェイトの多重取得を防ぐ。
+model LineIdentity {
+  id                String   @id @default(cuid())
+  lineUserId        String   @unique
+  shopifyCustomerId String   @unique
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+}
+
+model WebhookInbox {
+  id           String   @id @default(cuid())
+  shop         String
+  webhookId    String
+  topic        String
+  payload      Json
+  status       String   @default("pending")
+  attemptCount Int      @default(0)
+  leaseToken   String?
+  leaseUntil   DateTime?
+  lastError    String?
+  receivedAt   DateTime @default(now())
+  updatedAt    DateTime @default(now()) @updatedAt
+  completedAt  DateTime?
+
+  @@unique([shop, webhookId])
+  @@index([status, leaseUntil])
 }

@@ -28,12 +28,16 @@ import {
   parseCustomerFields,
   type CustomerStatusResult,
 } from "../lib/status-view.server";
+import { shopifyGraphql } from "../lib/shopify-graphql.server";
 
 /** JSON response helper. */
 function jsonResponse(data: Record<string, unknown>): Response {
   return new Response(JSON.stringify(data), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -102,7 +106,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
 
     // 2b. /apps/nk/status と同じ全metafieldクエリ
-    const customerResponse = await admin.graphql(
+    const customerData = await shopifyGraphql<{
+      customer: CustomerStatusResult | null;
+    }>(
+      admin,
       `#graphql
         query customerLotteryStatus($id: ID!) {
           customer(id: $id) {
@@ -119,11 +126,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
             notificationLog: metafield(namespace: "nkf", key: "notification_log") { value }
           }
         }`,
-      { variables: { id: existing.id } },
+      { id: existing.id },
     );
-
-    const customerJson = await customerResponse.json();
-    const customer = customerJson.data?.customer as CustomerStatusResult | null;
+    const customer = customerData.customer;
 
     if (!customer) {
       return jsonResponse({

@@ -118,9 +118,9 @@ describe("status-link-token", () => {
       if (!created.ok) throw new Error("unreachable");
 
       const parts = created.token.split(".");
-      // Flip the last character of the signature (valid base64url char).
+      // Flip the first character of the signature (valid base64url char).
       const sig = parts[2]!;
-      const flipped = (sig.endsWith("A") ? "B" : "A") + sig.slice(1);
+      const flipped = (sig.startsWith("A") ? "B" : "A") + sig.slice(1);
       const tampered = `${parts[0]}.${parts[1]}.${flipped}`;
 
       const verified = verifyStatusToken(tampered);

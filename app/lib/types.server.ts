@@ -24,11 +24,7 @@ export interface LotteryApplyRecord {
 }
 
 /** Purchase right JSON stored in nkf.purchase_right metafield */
-export interface PurchaseRight {
-  drop_id: string;
-  expires_at: string;
-  quota: number;
-}
+export type { PurchaseRight } from "./purchase-right.server";
 
 /** Draw options for executeDraw (supports both direct quota and allocation plan) */
 export interface DrawOptions {

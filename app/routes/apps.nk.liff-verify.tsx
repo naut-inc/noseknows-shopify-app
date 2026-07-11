@@ -2,17 +2,23 @@ import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import {
-  checkRateLimit,
-  recordRateLimitHits,
+  consumeRateLimit,
   RATE_LIMITS,
 } from "../lib/rate-limit.server";
 import type { AdminGraphQL } from "../lib/types.server";
+import { reserveLineIdentity } from "../lib/line-identity.server";
+import { shopifyGraphql, throwOnUserErrors } from "../lib/shopify-graphql.server";
+import { initializeCommerceAndRecordWeightEvent } from "../lib/weight-event.server";
+import { syncCustomerCommerceProjection } from "../lib/purchase-record.server";
 
 /** JSON response helper - all responses are HTTP 200 */
 function jsonResponse(data: Record<string, unknown>): Response {
   return new Response(JSON.stringify(data), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -91,7 +97,14 @@ async function fetchVerificationStatus(
   admin: AdminGraphQL,
   customerGid: string,
 ): Promise<{ verified: boolean; weight: number; lineUserId: string | null }> {
-  const response = await admin.graphql(
+  const data = await shopifyGraphql<{
+    customer: {
+      verified: { value: string } | null;
+      weight: { value: string } | null;
+      lineUserId: { value: string } | null;
+    } | null;
+  }>(
+    admin,
     `#graphql
       query customerVerifyStatus($id: ID!) {
         customer(id: $id) {
@@ -100,15 +113,9 @@ async function fetchVerificationStatus(
           lineUserId: metafield(namespace: "nkf", key: "line_user_id") { value }
         }
       }`,
-    { variables: { id: customerGid } },
+    { id: customerGid },
   );
-
-  const json = await response.json();
-  const customer = json.data?.customer as {
-    verified: { value: string } | null;
-    weight: { value: string } | null;
-    lineUserId: { value: string } | null;
-  } | null;
+  const customer = data.customer;
 
   return {
     verified: customer?.verified?.value === "true",
@@ -126,9 +133,11 @@ async function setVerifiedMetafields(
   admin: AdminGraphQL,
   customerGid: string,
   lineUserId: string,
-  currentWeight: number,
 ): Promise<void> {
-  const response = await admin.graphql(
+  const data = await shopifyGraphql<{
+    metafieldsSet: { userErrors: Array<{ field?: string[]; message?: string }> };
+  }>(
+    admin,
     `#graphql
       mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
         metafieldsSet(metafields: $metafields) {
@@ -136,8 +145,7 @@ async function setVerifiedMetafields(
         }
       }`,
     {
-      variables: {
-        metafields: [
+      metafields: [
           {
             ownerId: customerGid,
             namespace: "nkf",
@@ -152,25 +160,55 @@ async function setVerifiedMetafields(
             value: lineUserId,
             type: "single_line_text_field",
           },
-          {
-            ownerId: customerGid,
-            namespace: "nkf",
-            key: "lottery_weight",
-            value: String(currentWeight + 3),
-            type: "number_integer",
-          },
-        ],
-      },
+      ],
     },
   );
+  throwOnUserErrors("metafieldsSet(LIFF)", data.metafieldsSet.userErrors);
+}
 
-  const json = await response.json();
-  if (json.data?.metafieldsSet?.userErrors?.length > 0) {
-    const errorMsg = json.data.metafieldsSet.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(`Failed to set verified metafields: ${errorMsg}`);
+/** Backfill-safe lookup for LINE mappings created before LineIdentity existed. */
+async function findCustomerByLineUserId(
+  admin: AdminGraphQL,
+  lineUserId: string,
+  currentCustomerId: string,
+): Promise<string | null> {
+  let cursor: string | null = null;
+  for (let page = 0; page < 50; page++) {
+    const data: {
+      customers: {
+        nodes: Array<{
+          id: string;
+          lineUserId: { value: string } | null;
+        }>;
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      };
+    } = await shopifyGraphql(
+      admin,
+      `#graphql
+        query customersByLineIdentity($cursor: String) {
+          customers(first: 100, after: $cursor) {
+            nodes {
+              id
+              lineUserId: metafield(namespace: "nkf", key: "line_user_id") {
+                value
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+      { cursor },
+    );
+    const match = data.customers.nodes.find(
+      (customer) =>
+        customer.id !== currentCustomerId &&
+        customer.lineUserId?.value === lineUserId,
+    );
+    if (match) return match.id;
+    if (!data.customers.pageInfo.hasNextPage) return null;
+    cursor = data.customers.pageInfo.endCursor;
+    if (!cursor) throw new Error("Customer pagination is missing endCursor");
   }
+  throw new Error("Customer pagination exceeded the safety limit");
 }
 
 // ---------------------------------------------------------------------------
@@ -213,26 +251,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: false, error: "MISSING_TOKEN" });
   }
 
-  // 4. Rate limit (IP)
-  const clientIp =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    request.headers.get("cf-connecting-ip") ||
-    "unknown";
-  const ipKey = `liff:${clientIp}`;
-  const ipAllowed = await checkRateLimit(
-    db,
-    ipKey,
-    RATE_LIMITS.IP.maxCount,
-    RATE_LIMITS.IP.windowMs,
-  );
-  if (!ipAllowed) {
+  // 4. Shopify署名済みのログイン顧客単位で制限。
+  if (
+    !(await consumeRateLimit(db, {
+      key: `liff:customer:${loggedInCustomerId}`,
+      ...RATE_LIMITS.IP,
+    }))
+  ) {
     return jsonResponse({ ok: false, error: "RATE_LIMITED" });
   }
-
-  // 4.5 Rate limitカウンター即時更新 (無効トークン連打の攻撃防止)
-  await recordRateLimitHits(db, [
-    { key: ipKey, windowMs: RATE_LIMITS.IP.windowMs },
-  ]);
 
   try {
     // 5. LINE ID Token検証
@@ -246,9 +273,41 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       ? loggedInCustomerId
       : `gid://shopify/Customer/${loggedInCustomerId}`;
 
+    const legacyOwner = await findCustomerByLineUserId(
+      admin,
+      lineProfile.userId,
+      customerGid,
+    );
+    if (legacyOwner) {
+      return jsonResponse({ ok: false, error: "LINE_ALREADY_LINKED" });
+    }
+
     // 7. 既にverified済みかチェック (冪等性: weight二重加算を防止)
     const existingMeta = await fetchVerificationStatus(admin, customerGid);
+    if (
+      existingMeta.lineUserId &&
+      existingMeta.lineUserId !== lineProfile.userId
+    ) {
+      return jsonResponse({ ok: false, error: "CUSTOMER_ALREADY_LINKED" });
+    }
+
+    const reservation = await reserveLineIdentity(
+      db,
+      lineProfile.userId,
+      customerGid,
+    );
+    if (reservation !== "ok") {
+      return jsonResponse({ ok: false, error: reservation });
+    }
+
     if (existingMeta.verified) {
+      const pendingProjection = await db.weightEvent.findUnique({
+        where: { eventKey: `line-verify:${customerGid}` },
+        select: { id: true },
+      });
+      if (pendingProjection) {
+        await syncCustomerCommerceProjection(admin, db, customerGid);
+      }
       return jsonResponse({
         ok: true,
         verified: true,
@@ -258,11 +317,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     // 8. metafieldsSet: verified + line_user_id + weight加算
     const currentWeight = existingMeta.weight;
+    await initializeCommerceAndRecordWeightEvent(db, {
+      eventKey: `line-verify:${customerGid}`,
+      shopifyCustomerId: customerGid,
+      delta: 3,
+      kind: "line_verification",
+      observedShopifyWeight: currentWeight,
+    });
     await setVerifiedMetafields(
       admin,
       customerGid,
       lineProfile.userId,
-      currentWeight,
+    );
+    await syncCustomerCommerceProjection(
+      admin,
+      db,
+      customerGid,
     );
 
     return jsonResponse({ ok: true, verified: true });

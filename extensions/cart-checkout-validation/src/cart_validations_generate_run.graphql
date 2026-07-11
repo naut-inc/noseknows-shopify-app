@@ -1,4 +1,7 @@
 query CartValidationsGenerateRunInput {
+  shop {
+    localTime { date }
+  }
   localization {
     language {
       isoCode
@@ -12,9 +15,6 @@ query CartValidationsGenerateRunInput {
         }
         numberOfOrders
       }
-    }
-    currentTimestamp: attribute(key: "_nk_now") {
-      value
     }
     lines {
       quantity

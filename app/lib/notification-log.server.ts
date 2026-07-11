@@ -6,6 +6,7 @@
  */
 
 import type { AdminGraphQL } from "./types.server";
+import { shopifyGraphql, throwOnUserErrors } from "./shopify-graphql.server";
 
 const MAX_LOG_ENTRIES = 10;
 
@@ -30,22 +31,21 @@ export async function appendNotificationLog(
   customerGid: string,
   entry: NotificationLogEntry,
 ): Promise<void> {
-  // 既存のログを取得
-  const existing = await fetchNotificationLog(admin, customerGid);
-
-  // 新エントリを先頭に追加し、最大件数でトリム
-  const updated = [entry, ...existing].slice(0, MAX_LOG_ENTRIES);
-
-  // 書き戻し
-  const response = await admin.graphql(
-    `#graphql
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const snapshot = await fetchNotificationLogSnapshot(admin, customerGid);
+    const updated = [entry, ...snapshot.entries].slice(0, MAX_LOG_ENTRIES);
+    try {
+      const data = await shopifyGraphql<{
+        metafieldsSet: {
+          userErrors: Array<{ field?: string[]; message?: string; code?: string }>;
+        };
+      }>(admin, `#graphql
       mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
         metafieldsSet(metafields: $metafields) {
-          userErrors { field message }
+          userErrors { field message code }
         }
       }`,
-    {
-      variables: {
+      {
         metafields: [
           {
             ownerId: customerGid,
@@ -53,20 +53,53 @@ export async function appendNotificationLog(
             key: "notification_log",
             type: "json",
             value: JSON.stringify(updated),
+            compareDigest: snapshot.compareDigest,
           },
         ],
-      },
-    },
-  );
-
-  const json = await response.json();
-  const errors = json.data?.metafieldsSet?.userErrors;
-  if (errors?.length > 0) {
-    const msg = errors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    console.error(`[notification-log] Failed to update: ${msg}`);
+      });
+      throwOnUserErrors("notification_log update", data.metafieldsSet.userErrors);
+      return;
+    } catch (error) {
+      const message = String(error).toLowerCase();
+      if (
+        attempt < 3 &&
+        (message.includes("digest") || message.includes("stale_object"))
+      ) continue;
+      throw error;
+    }
   }
+}
+
+async function fetchNotificationLogSnapshot(
+  admin: AdminGraphQL,
+  customerGid: string,
+): Promise<{ entries: NotificationLogEntry[]; compareDigest: string | null }> {
+  const data = await shopifyGraphql<{
+    customer: {
+      metafield?: { value: string; compareDigest?: string | null } | null;
+    } | null;
+  }>(admin, `#graphql
+      query customerNotificationLog($id: ID!) {
+        customer(id: $id) {
+          metafield(namespace: "nkf", key: "notification_log") {
+            value
+            compareDigest
+          }
+        }
+      }`,
+    { id: customerGid });
+  if (!data.customer) {
+    throw new Error(`Shopify customer ${customerGid} not found`);
+  }
+  const metafield = data.customer.metafield;
+  if (!metafield?.value) {
+    return { entries: [], compareDigest: metafield?.compareDigest ?? null };
+  }
+  const parsed: unknown = JSON.parse(metafield.value);
+  return {
+    entries: Array.isArray(parsed) ? parsed : [],
+    compareDigest: metafield.compareDigest ?? null,
+  };
 }
 
 /**
@@ -77,22 +110,7 @@ export async function fetchNotificationLog(
   customerGid: string,
 ): Promise<NotificationLogEntry[]> {
   try {
-    const response = await admin.graphql(
-      `#graphql
-        query customerNotificationLog($id: ID!) {
-          customer(id: $id) {
-            metafield(namespace: "nkf", key: "notification_log") {
-              value
-            }
-          }
-        }`,
-      { variables: { id: customerGid } },
-    );
-    const json = await response.json();
-    const value = json.data?.customer?.metafield?.value;
-    if (!value) return [];
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : [];
+    return (await fetchNotificationLogSnapshot(admin, customerGid)).entries;
   } catch {
     return [];
   }

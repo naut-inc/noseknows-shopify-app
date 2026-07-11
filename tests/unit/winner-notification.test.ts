@@ -8,7 +8,7 @@
  * - Mixed state scenarios
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 
 // Resend 連携 (ENABLED顧客向け Mail+LINE デュアル配信) は外部API依存のため、
 // テストでは email.server をモックして Resend 呼び出しを差し替える。
@@ -39,8 +39,8 @@ import { sendWinnerNotificationEmail } from "../../app/lib/email.server";
 function makeGraphqlDispatcher(
   inviteResponse: Record<string, unknown>,
 ): ReturnType<typeof vi.fn> {
-  return vi.fn().mockImplementation(async (query: string) => ({
-    json: async () => {
+  return vi.fn().mockImplementation(async (query: string) => {
+    const payload = (() => {
       if (query.includes("customerSendAccountInviteEmail")) {
         return inviteResponse;
       }
@@ -51,8 +51,9 @@ function makeGraphqlDispatcher(
         return { data: { metafieldsSet: { userErrors: [] } } };
       }
       return { data: {} };
-    },
-  }));
+    })();
+    return new Response(JSON.stringify(payload));
+  });
 }
 
 /**
@@ -98,10 +99,23 @@ function mockAdminWithErrors(
  */
 function mockDb(): {
   notificationLog: { create: ReturnType<typeof vi.fn> };
+  notificationAttempt: {
+    upsert: ReturnType<typeof vi.fn>;
+    updateMany: ReturnType<typeof vi.fn>;
+    update: ReturnType<typeof vi.fn>;
+  };
 } {
   return {
     notificationLog: {
       create: vi.fn().mockResolvedValue({ id: "mock-log-id" }),
+    },
+    notificationAttempt: {
+      upsert: vi.fn().mockImplementation(async ({ create }) => ({
+        id: `attempt-${create.eventKey}`,
+        ...create,
+      })),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      update: vi.fn().mockImplementation(async ({ data }) => data),
     },
   };
 }
@@ -121,6 +135,7 @@ function makeWinner(
     dropId: overrides.dropId ?? "gid://shopify/Product/12345",
     drawId: overrides.drawId ?? "draw-001",
     state: overrides.state ?? "DISABLED",
+    lineUserId: overrides.lineUserId,
   };
 }
 
@@ -174,6 +189,11 @@ describe("sendWinnerNotifications", () => {
     });
   });
 
+  afterEach(() => {
+    delete process.env.LINE_MESSAGING_TOKEN;
+    vi.unstubAllGlobals();
+  });
+
   // UT-1: DISABLED顧客にinvite送信
   it("UT-1: should send invite to DISABLED customers and count correctly", async () => {
     const winners = [makeWinner({ idx: 1, state: "DISABLED" })];
@@ -219,6 +239,7 @@ describe("sendWinnerNotifications", () => {
       to: "user1@example.com",
       subject: expect.stringContaining("当選"),
       text: expect.stringContaining("当選"),
+      idempotencyKey: expect.stringContaining("winner:"),
     });
 
     // Shopify accountInvite mutation は呼ばれない
@@ -255,8 +276,8 @@ describe("sendWinnerNotifications", () => {
     expect(logData.customerState).toBe("INVITED");
   });
 
-  // UT-4: API失敗時にfailedカウントが増加し、NotificationLogに記録されること
-  it("UT-4: should count and log failures when API call fails", async () => {
+  // UT-4: 招待API失敗は重複送信せず手動対応に回す。
+  it("UT-4: should require manual review when an invite call fails", async () => {
     const failAdmin = mockAdminWithErrors([
       { field: ["customerId"], message: "Rate limit exceeded" },
     ]);
@@ -269,12 +290,13 @@ describe("sendWinnerNotifications", () => {
     );
 
     expect(result.sent).toBe(0);
-    expect(result.failed).toBe(1);
+    expect(result.failed).toBe(0);
     expect(result.skipped).toBe(0);
+    expect(result.manualRequired).toBe(1);
 
     const logData = db.notificationLog.create.mock.calls[0][0].data;
     expect(logData.notificationType).toBe("account_invite");
-    expect(logData.status).toBe("failed");
+    expect(logData.status).toBe("manual_required");
     expect(logData.errorMessage).toContain("Rate limit exceeded");
   });
 
@@ -311,6 +333,24 @@ describe("sendWinnerNotifications", () => {
 
     // 全5名分の NotificationLog が作成される
     expect(db.notificationLog.create).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps the winner retryable until every required channel succeeds", async () => {
+    process.env.LINE_MESSAGING_TOKEN = "test-token";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("failed", { status: 500 })),
+    );
+    const result = await sendWinnerNotifications(
+      admin as never,
+      db as never,
+      [makeWinner({ state: "ENABLED", lineUserId: "line-user" })],
+    );
+
+    expect(result.sent).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.manualRequired).toBe(0);
+    expect(result.deliveryCommitted).toBe(1);
   });
 
   // DECLINED顧客はメール送信ルートが無いためスキップされる

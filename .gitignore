@@ -40,3 +40,4 @@ tsconfig.tsbuildinfo
 .cursor/
 .gemini/
 .env*.local
+.env*

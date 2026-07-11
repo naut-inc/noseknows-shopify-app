@@ -4,6 +4,7 @@
  */
 
 import type { AdminGraphQL, LotteryApplyRecord } from "./types.server";
+import { shopifyGraphql, throwOnUserErrors } from "./shopify-graphql.server";
 
 export type { LotteryApplyRecord };
 
@@ -23,6 +24,9 @@ export interface CustomerData {
   weight: {
     value: string;
   } | null;
+  penaltyUntil: {
+    value: string;
+  } | null;
 }
 
 /**
@@ -36,7 +40,10 @@ export async function findCustomerByEmail(
   admin: AdminGraphQL,
   email: string,
 ): Promise<CustomerData | null> {
-  const response = await admin.graphql(
+  const data = await shopifyGraphql<{
+    customerByIdentifier: CustomerData | null;
+  }>(
+    admin,
     `#graphql
       query customerByEmail($identifier: CustomerIdentifierInput!) {
         customerByIdentifier(identifier: $identifier) {
@@ -54,18 +61,14 @@ export async function findCustomerByEmail(
           weight: metafield(namespace: "nkf", key: "lottery_weight") {
             value
           }
+          penaltyUntil: metafield(namespace: "nkf", key: "penalty_until") {
+            value
+          }
         }
       }`,
-    {
-      variables: {
-        identifier: { emailAddress: email },
-      },
-    },
+    { identifier: { emailAddress: email } },
   );
-
-  const json = await response.json();
-  const customer = json.data?.customerByIdentifier;
-  return customer ?? null;
+  return data.customerByIdentifier;
 }
 
 /**
@@ -87,7 +90,13 @@ export async function createCustomer(
     { drop_id: dropId, applied_at: now, status: "pending" },
   ];
 
-  const response = await admin.graphql(
+  const data = await shopifyGraphql<{
+    customerCreate: {
+      customer: { id: string } | null;
+      userErrors: Array<{ field?: string[]; message?: string }>;
+    };
+  }>(
+    admin,
     `#graphql
       mutation customerCreate($input: CustomerInput!) {
         customerCreate(input: $input) {
@@ -101,152 +110,68 @@ export async function createCustomer(
         }
       }`,
     {
-      variables: {
-        input: {
-          email,
-          tags: ["NK_APPLY"],
-          metafields: [
-            {
-              namespace: "nkf",
-              key: "lottery_applies",
-              value: JSON.stringify(initialApplies),
-              type: "json",
-            },
-            {
-              namespace: "nkf",
-              key: "lottery_weight",
-              value: "1",
-              type: "number_integer",
-            },
-          ],
-        },
-      },
-    },
-  );
-
-  const json = await response.json();
-  const result = json.data?.customerCreate;
-
-  if (result?.userErrors?.length > 0) {
-    const errorMsg = result.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(`Customer creation failed: ${errorMsg}`);
-  }
-
-  return result!.customer!.id;
-}
-
-/**
- * Add a lottery apply record to customer's metafield.
- * 既存のlottery_appliesメタフィールドに新しい応募を追加。
- *
- * @param admin - Shopify Admin GraphQL client
- * @param customerId - Shopify customer GID
- * @param dropId - Product GID for the lottery drop
- * @param existingApplies - Current array of apply records
- */
-export async function addApplyRecord(
-  admin: AdminGraphQL,
-  customerId: string,
-  dropId: string,
-  existingApplies: LotteryApplyRecord[],
-): Promise<void> {
-  const now = new Date().toISOString();
-  const updatedApplies: LotteryApplyRecord[] = [
-    ...existingApplies,
-    { drop_id: dropId, applied_at: now, status: "pending" },
-  ];
-
-  const response = await admin.graphql(
-    `#graphql
-      mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
-        metafieldsSet(metafields: $metafields) {
-          metafields {
-            id
-          }
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-    {
-      variables: {
+      input: {
+        email,
+        tags: ["NK_APPLY"],
         metafields: [
           {
-            ownerId: customerId,
             namespace: "nkf",
             key: "lottery_applies",
-            value: JSON.stringify(updatedApplies),
+            value: JSON.stringify(initialApplies),
             type: "json",
           },
-        ],
-      },
-    },
-  );
-
-  const json = await response.json();
-  const result = json.data?.metafieldsSet;
-
-  if (result?.userErrors?.length > 0) {
-    const errorMsg = result.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(`Failed to update lottery_applies: ${errorMsg}`);
-  }
-}
-
-/**
- * Increment the customer's weight score.
- * 初回応募時にweight加算する。NK_WAITLISTユーザーは+2（waitlist +1, apply +1）。
- *
- * @param admin - Shopify Admin GraphQL client
- * @param customerId - Shopify customer GID
- * @param currentWeight - Current weight value
- * @param increment - Amount to increment (default: 1)
- */
-export async function incrementWeight(
-  admin: AdminGraphQL,
-  customerId: string,
-  currentWeight: number,
-  increment: number = 1,
-): Promise<void> {
-  const response = await admin.graphql(
-    `#graphql
-      mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
-        metafieldsSet(metafields: $metafields) {
-          metafields {
-            id
-          }
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-    {
-      variables: {
-        metafields: [
           {
-            ownerId: customerId,
             namespace: "nkf",
             key: "lottery_weight",
-            value: String(currentWeight + increment),
+            value: "1",
             type: "number_integer",
           },
         ],
       },
     },
   );
-
-  const json = await response.json();
-  const result = json.data?.metafieldsSet;
-
-  if (result?.userErrors?.length > 0) {
-    const errorMsg = result.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(`Failed to increment weight: ${errorMsg}`);
+  throwOnUserErrors("customerCreate", data.customerCreate.userErrors);
+  if (!data.customerCreate.customer) {
+    throw new Error("customerCreate returned no customer");
   }
+  return data.customerCreate.customer.id;
+}
+
+/** Set an exact weight target so retries cannot double-increment it. */
+export async function setWeight(
+  admin: AdminGraphQL,
+  customerId: string,
+  targetWeight: number,
+): Promise<void> {
+  const data = await shopifyGraphql<{
+    metafieldsSet: {
+      userErrors: Array<{ field?: string[]; message?: string }>;
+    };
+  }>(
+    admin,
+    `#graphql
+      mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
+        metafieldsSet(metafields: $metafields) {
+          metafields {
+            id
+          }
+          userErrors {
+            field
+            message
+          }
+        }
+      }`,
+    {
+      metafields: [
+        {
+          ownerId: customerId,
+          namespace: "nkf",
+          key: "lottery_weight",
+          value: String(targetWeight),
+          type: "number_integer",
+        },
+      ],
+    },
+  );
+  throwOnUserErrors("metafieldsSet(weight)", data.metafieldsSet.userErrors);
 }

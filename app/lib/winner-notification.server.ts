@@ -20,6 +20,7 @@ import { processInBatches } from "./batch-processor.server";
 import {
   sendLinePushMessage,
   buildWinnerLineMessage,
+  createLineRetryKey,
 } from "./line-messaging.server";
 import {
   appendNotificationLog,
@@ -30,18 +31,22 @@ import {
   buildAccountInviteContent,
   buildWinnerEmailContent,
 } from "./notification-templates.server";
+import { runNotificationAttempt } from "./notification-attempt.server";
+import { shopifyGraphql, throwOnUserErrors } from "./shopify-graphql.server";
 
 /**
  * Purchase deadline window after winning (hours).
  * 24h はビジネスルール (cart-validation の expires_at と整合)。
  * Drop運用で長さを変えるなら env 化する。
  */
-const PURCHASE_WINDOW_HOURS = 24;
+export const PURCHASE_WINDOW_HOURS = 24;
 
 export interface NotificationResult {
   sent: number;
   failed: number;
   skipped: number;
+  manualRequired: number;
+  deliveryCommitted: number;
 }
 
 export interface WinnerForNotification {
@@ -62,7 +67,12 @@ export async function sendAccountInviteEmail(
   customerId: string,
 ): Promise<void> {
   const invite = buildAccountInviteContent(PURCHASE_WINDOW_HOURS);
-  const response = await admin.graphql(
+  const data = await shopifyGraphql<{
+    customerSendAccountInviteEmail: {
+      userErrors: Array<{ field?: string[]; message?: string }>;
+    };
+  }>(
+    admin,
     `#graphql
       mutation CustomerSendAccountInviteEmail($customerId: ID!, $email: EmailInput) {
         customerSendAccountInviteEmail(customerId: $customerId, email: $email) {
@@ -71,28 +81,21 @@ export async function sendAccountInviteEmail(
         }
       }`,
     {
-      variables: {
-        customerId,
-        email: {
-          subject: invite.subject,
-          customMessage: invite.customMessage,
-        },
+      customerId,
+      email: {
+        subject: invite.subject,
+        customMessage: invite.customMessage,
       },
     },
   );
-
-  const json = await response.json();
-  const errors = json.data?.customerSendAccountInviteEmail?.userErrors;
-  if (errors?.length > 0) {
-    const msg = errors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(`Account invite failed: ${msg}`);
-  }
+  throwOnUserErrors(
+    "Account invite",
+    data.customerSendAccountInviteEmail.userErrors,
+  );
 }
 
 /** Per-channel send outcome. */
-type ChannelOutcome = "sent" | "failed" | "skipped";
+type ChannelOutcome = "sent" | "failed" | "skipped" | "manual_required";
 
 interface NotifyOneResult {
   line: ChannelOutcome;
@@ -102,9 +105,15 @@ interface NotifyOneResult {
 }
 
 /** Aggregate per-winner channel outcome into a single status. */
-function aggregateStatus(outcome: NotifyOneResult): "sent" | "failed" | "skipped" {
-  if (outcome.line === "sent" || outcome.email === "sent") return "sent";
+function aggregateStatus(
+  outcome: NotifyOneResult,
+): "sent" | "failed" | "skipped" | "manual_required" {
+  if (
+    outcome.line === "manual_required" ||
+    outcome.email === "manual_required"
+  ) return "manual_required";
   if (outcome.line === "failed" || outcome.email === "failed") return "failed";
+  if (outcome.line === "sent" || outcome.email === "sent") return "sent";
   return "skipped";
 }
 
@@ -115,6 +124,7 @@ function aggregateStatus(outcome: NotifyOneResult): "sent" | "failed" | "skipped
  */
 async function notifyOne(
   admin: AdminGraphQL,
+  db: PrismaClient,
   winner: WinnerForNotification,
 ): Promise<NotifyOneResult> {
   const storeDomain = process.env.CUSTOMER_DOMAIN ?? "noseknows.jp";
@@ -124,18 +134,37 @@ async function notifyOne(
   let lineOutcome: ChannelOutcome = "skipped";
   if (winner.lineUserId) {
     const lineMessages = buildWinnerLineMessage(storeDomain);
-    const lineResult = await sendLinePushMessage(
-      winner.lineUserId,
-      lineMessages,
+    const eventKey =
+      `winner:${winner.drawId}:${winner.shopifyCustomerId}:${winner.dropId}:line`;
+    const providerKey = createLineRetryKey(eventKey);
+    const attempt = await runNotificationAttempt(
+      db,
+      {
+        eventKey,
+        shopifyCustomerId: winner.shopifyCustomerId,
+        email: winner.email,
+        dropId: winner.dropId,
+        drawId: winner.drawId,
+        channel: "line",
+        providerKey,
+      },
+      async (retryKey) => {
+        const lineResult = await sendLinePushMessage(
+          winner.lineUserId!,
+          lineMessages,
+          retryKey,
+        );
+        if (!lineResult.sent) throw new Error(lineResult.error ?? "LINE push failed");
+      },
     );
-    if (lineResult.sent) {
+    if (attempt.status === "sent") {
       lineOutcome = "sent";
+    } else if (attempt.status === "manual_required") {
+      lineOutcome = "manual_required";
+      errorMessage = attempt.error ?? "LINE notification requires manual review";
     } else {
       lineOutcome = "failed";
-      errorMessage = lineResult.error ?? "LINE push failed";
-      console.warn(
-        `[notify] LINE push failed for ${winner.shopifyCustomerId}: ${lineResult.error}`,
-      );
+      errorMessage = attempt.error ?? "LINE notification attempt failed";
     }
   }
 
@@ -144,32 +173,64 @@ async function notifyOne(
   // ENABLED は Resend で 当選通知メール (アカウントは既にあるのでログイン誘導)
   let emailOutcome: ChannelOutcome = "skipped";
   if (winner.state === "DISABLED" || winner.state === "INVITED") {
-    try {
-      await sendAccountInviteEmail(admin, winner.shopifyCustomerId);
+    const eventKey =
+      `winner:${winner.drawId}:${winner.shopifyCustomerId}:${winner.dropId}:email`;
+    const attempt = await runNotificationAttempt(
+      db,
+      {
+        eventKey,
+        shopifyCustomerId: winner.shopifyCustomerId,
+        email: winner.email,
+        dropId: winner.dropId,
+        drawId: winner.drawId,
+        channel: "email",
+        providerKey: eventKey,
+        deliveryMode: "at_most_once",
+      },
+      () => sendAccountInviteEmail(admin, winner.shopifyCustomerId),
+    );
+    if (attempt.status === "sent") {
       emailOutcome = "sent";
-    } catch (error) {
+    } else if (attempt.status === "manual_required") {
+      emailOutcome = "manual_required";
+      errorMessage = errorMessage ?? attempt.error ?? "Account invite requires manual review";
+    } else {
       emailOutcome = "failed";
-      const msg = error instanceof Error ? error.message : String(error);
-      errorMessage = errorMessage ?? msg;
-      console.warn(
-        `[notify] Account invite failed for ${winner.shopifyCustomerId}: ${msg}`,
-      );
+      errorMessage = errorMessage ?? attempt.error ?? "Account invite attempt failed";
     }
   } else if (winner.state === "ENABLED") {
     const content = buildWinnerEmailContent(storeDomain, PURCHASE_WINDOW_HOURS);
-    const result = await sendWinnerNotificationEmail({
-      to: winner.email,
-      subject: content.subject,
-      text: content.text,
-    });
-    if (result.ok) {
+    const eventKey =
+      `winner:${winner.drawId}:${winner.shopifyCustomerId}:${winner.dropId}:email`;
+    const attempt = await runNotificationAttempt(
+      db,
+      {
+        eventKey,
+        shopifyCustomerId: winner.shopifyCustomerId,
+        email: winner.email,
+        dropId: winner.dropId,
+        drawId: winner.drawId,
+        channel: "email",
+        providerKey: eventKey,
+      },
+      async (idempotencyKey) => {
+        const result = await sendWinnerNotificationEmail({
+          to: winner.email,
+          subject: content.subject,
+          text: content.text,
+          idempotencyKey,
+        });
+        if (!result.ok) throw new Error(result.error);
+      },
+    );
+    if (attempt.status === "sent") {
       emailOutcome = "sent";
+    } else if (attempt.status === "manual_required") {
+      emailOutcome = "manual_required";
+      errorMessage = errorMessage ?? attempt.error ?? "Winner email requires manual review";
     } else {
       emailOutcome = "failed";
-      errorMessage = errorMessage ?? result.error;
-      console.warn(
-        `[notify] Winner email (Resend) failed for ${winner.shopifyCustomerId}: ${result.error}`,
-      );
+      errorMessage = errorMessage ?? attempt.error ?? "Winner email attempt failed";
     }
   } else {
     // DECLINED 等: 自動配信はskip、運用で手動対応
@@ -189,19 +250,25 @@ export async function sendWinnerNotifications(
   db: PrismaClient,
   winners: WinnerForNotification[],
 ): Promise<NotificationResult> {
-  const result: NotificationResult = { sent: 0, failed: 0, skipped: 0 };
+  const result: NotificationResult = {
+    sent: 0,
+    failed: 0,
+    skipped: 0,
+    manualRequired: 0,
+    deliveryCommitted: 0,
+  };
 
   const batchResults = await processInBatches(
     winners,
     5, // API呼出しを含むため小さめのバッチ
-    (winner) => notifyOne(admin, winner),
+    (winner) => notifyOne(admin, db, winner),
     500, // バッチ間ディレイ
   );
 
   // DB記録とカウント集計
   for (const br of batchResults) {
     const winner = br.item;
-    let status: "sent" | "failed" | "skipped" = "skipped";
+    let status: "sent" | "failed" | "skipped" | "manual_required" = "skipped";
     let outcome: NotifyOneResult = { line: "skipped", email: "skipped" };
     let errorMessage: string | null = null;
 
@@ -217,14 +284,26 @@ export async function sendWinnerNotifications(
     } else if (br.result) {
       outcome = br.result;
       status = aggregateStatus(outcome);
-      if (status === "failed" && outcome.errorMessage) {
+      if (
+        (status === "failed" || status === "manual_required") &&
+        outcome.errorMessage
+      ) {
         errorMessage = outcome.errorMessage;
       }
     }
 
     if (status === "sent") result.sent++;
     else if (status === "failed") result.failed++;
+    else if (status === "manual_required") result.manualRequired++;
     else result.skipped++;
+    if (
+      outcome.line === "sent" ||
+      outcome.email === "sent" ||
+      outcome.line === "manual_required" ||
+      outcome.email === "manual_required"
+    ) {
+      result.deliveryCommitted++;
+    }
 
     // notificationType: 互換のため代表的なチャネル名を1つ採用
     const notificationType =

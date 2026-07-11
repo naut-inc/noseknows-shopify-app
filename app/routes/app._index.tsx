@@ -57,10 +57,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       }),
     ) ?? [];
 
-  const recentDraws = await db.lotteryDraw.findMany({
-    orderBy: { drawnAt: "desc" },
-    take: HISTORY_LIMIT,
-  });
+  const [recentDraws, manualReviews] = await Promise.all([
+    db.lotteryDraw.findMany({
+      orderBy: { drawnAt: "desc" },
+      take: HISTORY_LIMIT,
+    }),
+    db.manualReview.findMany({
+      where: { status: "open" },
+      orderBy: { createdAt: "asc" },
+      take: 20,
+    }),
+  ]);
 
   // 抽選履歴のdropIdから商品名を解決
   const drawProductIds = [...new Set(recentDraws.map((d) => d.dropId))];
@@ -95,7 +102,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     productTitle: productTitleMap.get(d.dropId) ?? "(不明な商品)",
   }));
 
-  return { products, recentDraws: recentDrawsWithTitle };
+  return { products, recentDraws: recentDrawsWithTitle, manualReviews };
 };
 
 // --- Action: 抽選実行 or 繰り上げ実行 ---
@@ -104,6 +111,44 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   const formData = await request.formData();
   const intent = formData.get("intent") as string;
+
+  if (intent === "retry-review" || intent === "resolve-review") {
+    const reviewId = String(formData.get("reviewId") ?? "");
+    const review = await db.manualReview.findUnique({ where: { id: reviewId } });
+    if (!review || review.status !== "open") {
+      return { ok: false, error: "対象の手動対応イベントが見つかりません", intent };
+    }
+    if (intent === "retry-review") {
+      const details = review.details as Prisma.JsonObject;
+      const webhookInboxId = details.webhookInboxId;
+      if (typeof webhookInboxId !== "string") {
+        return { ok: false, error: "このイベントは自動再実行できません", intent };
+      }
+      await db.$transaction([
+        db.webhookInbox.update({
+          where: { id: webhookInboxId },
+          data: {
+            status: "pending",
+            attemptCount: 0,
+            leaseToken: null,
+            leaseUntil: null,
+            completedAt: null,
+            lastError: null,
+          },
+        }),
+        db.manualReview.update({
+          where: { id: review.id },
+          data: { status: "replayed", resolvedAt: new Date() },
+        }),
+      ]);
+      return { ok: true, intent, message: "Webhookを再実行キューに戻しました" };
+    }
+    await db.manualReview.update({
+      where: { id: review.id },
+      data: { status: "resolved", resolvedAt: new Date() },
+    });
+    return { ok: true, intent, message: "手動対応済みとして記録しました" };
+  }
 
   if (intent === "draw") {
     const dropId = formData.get("dropId") as string;
@@ -294,7 +339,7 @@ type Product = {
 };
 
 export default function Index() {
-  const { products, recentDraws } = useLoaderData<typeof loader>();
+  const { products, recentDraws, manualReviews } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const shopify = useAppBridge();
 
@@ -381,6 +426,31 @@ export default function Index() {
 
   return (
     <s-page heading="NOSE KNOWS Drop管理">
+      {manualReviews.length > 0 && (
+        <s-section heading={`要手動対応 (${manualReviews.length})`}>
+          <s-banner heading="自動処理で確定できないイベントがあります" tone="critical">
+            {manualReviews.map((review) => (
+              <s-stack key={review.id} direction="inline" gap="base" align-items="center">
+                <s-paragraph>
+                  {review.kind} / {review.shopifyOrderId ?? review.dropId ?? review.eventKey}
+                </s-paragraph>
+                {review.kind.startsWith("webhook_") && (
+                  <fetcher.Form method="post">
+                    <input type="hidden" name="reviewId" value={review.id} />
+                    <input type="hidden" name="intent" value="retry-review" />
+                    <s-button type="submit">RETRY</s-button>
+                  </fetcher.Form>
+                )}
+                <fetcher.Form method="post">
+                  <input type="hidden" name="reviewId" value={review.id} />
+                  <input type="hidden" name="intent" value="resolve-review" />
+                  <s-button type="submit">RESOLVE</s-button>
+                </fetcher.Form>
+              </s-stack>
+            ))}
+          </s-banner>
+        </s-section>
+      )}
       {/* 抽選実行セクション */}
       <s-section heading="抽選実行">
         <s-stack direction="block" gap="base">

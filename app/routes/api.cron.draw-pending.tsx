@@ -11,7 +11,6 @@
  * ヘッダ付きで発火する想定。手動の /api/cron/draw とは別エンドポイント。
  */
 
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import type { LoaderFunctionArgs } from "react-router";
 import { unauthenticated } from "../shopify.server";
@@ -21,6 +20,10 @@ import {
   findNextUndrawnDay,
   isDayReadyToDraw,
 } from "../lib/draw-pending.server";
+import { verifyCronRequest } from "../lib/cron-auth.server";
+import { shopifyGraphql } from "../lib/shopify-graphql.server";
+
+export const maxDuration = 300;
 
 interface DropProductMeta {
   id: string;
@@ -28,6 +31,23 @@ interface DropProductMeta {
   drawAt: string | null;
   allocationPlan: number[] | null;
   dropNumber: number | null;
+}
+
+interface ShopifyDropProduct {
+  id: string;
+  title: string;
+  drawAt?: { value: string } | null;
+  allocationPlan?: { value: string } | null;
+  dropNumber?: { value: string } | null;
+}
+
+interface DropCollectionData {
+  collectionByHandle?: {
+    products?: {
+      nodes?: ShopifyDropProduct[];
+      pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+    };
+  } | null;
 }
 
 interface ProcessedEntry {
@@ -66,20 +86,6 @@ function jsonResponse(
   });
 }
 
-function verifyCronSecret(request: Request): boolean {
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret) {
-    console.error("[draw-pending] CRON_SECRET is not configured");
-    return false;
-  }
-  const authHeader = request.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) return false;
-  const token = authHeader.slice(7);
-  const hmac = (data: string) =>
-    createHmac("sha256", "nk-cron").update(data).digest();
-  return timingSafeEqual(hmac(token), hmac(cronSecret));
-}
-
 /**
  * Fetch all drop products from the `drop` collection with their
  * draw_at / allocation_plan / drop_number metafields.
@@ -87,17 +93,15 @@ function verifyCronSecret(request: Request): boolean {
 async function fetchDropProducts(
   admin: Awaited<ReturnType<typeof unauthenticated.admin>>["admin"],
 ): Promise<DropProductMeta[]> {
-  const response = await admin.graphql(
-    // 50件上限。NOSE KNOWSは月1〜2件のDropのため当面十分だが、累積した
-    // アーカイブDropを除外したくなったら status="ACTIVE" フィルタや
-    // カーソルベースのページネーションへの切り替えを検討する。
-    //
-    // Admin API 2024-10で Query.collection(handle:) は削除された。
-    // collectionByHandle が handle 取得用の正規ルート。
+  const products: ShopifyDropProduct[] = [];
+  let cursor: string | null = null;
+  let hasNextPage = true;
+  while (hasNextPage) {
+    const json: DropCollectionData = await shopifyGraphql<DropCollectionData>(admin,
     `#graphql
-      query dropCollectionProducts {
+      query dropCollectionProducts($cursor: String) {
         collectionByHandle(handle: "drop") {
-          products(first: 50) {
+          products(first: 50, after: $cursor) {
             nodes {
               id
               title
@@ -105,21 +109,30 @@ async function fetchDropProducts(
               allocationPlan: metafield(namespace: "nkf", key: "allocation_plan") { value }
               dropNumber: metafield(namespace: "nkf", key: "drop_number") { value }
             }
+            pageInfo { hasNextPage endCursor }
           }
         }
       }`,
-  );
+      { cursor },
+    );
+    if (json.collectionByHandle == null) {
+      throw new Error("Shopify collection 'drop' was not found");
+    }
+    const connection: NonNullable<
+      NonNullable<DropCollectionData["collectionByHandle"]>["products"]
+    > | undefined = json.collectionByHandle.products;
+    if (!connection) {
+      throw new Error("Shopify drop collection response is missing products");
+    }
+    products.push(...(connection.nodes ?? []));
+    hasNextPage = connection.pageInfo?.hasNextPage === true;
+    cursor = connection.pageInfo?.endCursor ?? null;
+    if (hasNextPage && !cursor) {
+      throw new Error("Shopify pagination returned no endCursor");
+    }
+  }
 
-  const json = await response.json();
-  const nodes = json.data?.collectionByHandle?.products?.nodes ?? [];
-
-  return nodes.map((p: {
-    id: string;
-    title: string;
-    drawAt?: { value: string } | null;
-    allocationPlan?: { value: string } | null;
-    dropNumber?: { value: string } | null;
-  }) => {
+  return products.map((p) => {
     let allocationPlan: number[] | null = null;
     if (p.allocationPlan?.value) {
       try {
@@ -151,7 +164,7 @@ async function fetchDropProducts(
 
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  if (!verifyCronSecret(request)) {
+  if (!verifyCronRequest(request, "draw-pending")) {
     return jsonResponse({ ok: false, error: "UNAUTHORIZED" }, 401);
   }
 
@@ -211,9 +224,24 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       // 既存のLotteryDraw記録から、抽選済みのday一覧を取得
       const drawnRecords = await db.lotteryDraw.findMany({
         where: { dropId: product.id },
-        select: { day: true },
+        select: { day: true, status: true },
       });
-      const drawnDays = new Set(drawnRecords.map((r) => r.day));
+      if (
+        drawnRecords.some((record) => record.status === "legacy_manual_review")
+      ) {
+        summary.skipped.push({
+          id: product.id,
+          title: product.title,
+          reason: "legacy_draw_requires_manual_review",
+        });
+        continue;
+      }
+      // partial/processingは同じdayを再開する。completedだけが次dayへ進む。
+      const drawnDays = new Set(
+        drawnRecords
+          .filter((record) => record.status === "completed")
+          .map((record) => record.day),
+      );
 
       // 次に抽選すべきday (1から順に最初の未抽選)
       const nextDay = findNextUndrawnDay(

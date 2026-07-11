@@ -247,15 +247,7 @@ describe("processInBatches", () => {
 
     it("should split items into correct number of batches (25 items, batchSize=10 -> 3 batches)", async () => {
       const items = Array.from({ length: 25 }, (_, i) => i);
-      let batchCount = 0;
-      const processorCalls: number[][] = [];
-      let currentBatch: number[] = [];
-
-      // バッチ境界を検出するためにPromise.allSettled内の呼び出し順序を追跡
-      const processor = async (n: number) => {
-        currentBatch.push(n);
-        return n;
-      };
+      const processor = async (n: number) => n;
 
       // processInBatchesは内部でsetTimeoutを使うので、delayMs=0で実行
       const results = await processInBatches(items, 10, processor, 0);
@@ -316,7 +308,6 @@ describe("processInBatches", () => {
   describe("single batch", () => {
     it("should process in a single batch when items < batchSize", async () => {
       const items = [1, 2, 3];
-      const delayFn = vi.fn();
 
       // setTimeout呼び出し回数でバッチ間ディレイの有無を確認
       // items.length < batchSize なので、ディレイは発生しないはず
@@ -354,6 +345,7 @@ describe("processInBatches", () => {
 
       const results = await promise;
       expect(results).toHaveLength(5);
+      expect(processedCount).toBe(5);
 
       vi.useRealTimers();
     });
