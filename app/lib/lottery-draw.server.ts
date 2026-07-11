@@ -5,15 +5,18 @@
  * and DB record management for the lottery draw process.
  */
 
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type {
   AdminGraphQL,
   DrawOptions,
   LotteryApplyRecord,
 } from "./types.server";
-import { createPurchaseRight } from "./purchase-right.server";
+import { PURCHASE_RIGHT_HOURS, parsePurchaseRights } from "./purchase-right.server";
 import { processInBatches } from "./batch-processor.server";
 import { sendWinnerNotifications } from "./winner-notification.server";
+import { syncCustomerLotteryProjection } from "./customer-projection.server";
+import { shopifyGraphql, throwOnUserErrors } from "./shopify-graphql.server";
 
 // re-export: 既存のテストが lottery-draw.server から processInBatches をインポートしているため
 export { processInBatches };
@@ -58,6 +61,8 @@ interface CustomerMetafieldData {
   lotteryApplies: LotteryApplyRecord[];
   state: string;
   lineUserId: string | null;
+  purchaseRights: ReturnType<typeof parsePurchaseRights>;
+  purchasedDropIds: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -75,6 +80,11 @@ interface CustomerMetafieldData {
 export function selectWinners(
   applicants: EnrichedApplicant[],
   quota: number,
+  randomSource: () => number = () => {
+    const randomBuffer = new Uint32Array(1);
+    crypto.getRandomValues(randomBuffer);
+    return randomBuffer[0] / 0x100000000;
+  },
 ): EnrichedApplicant[] {
   // 応募者数が枠以下なら全員当選
   if (quota >= applicants.length) {
@@ -92,11 +102,7 @@ export function selectWinners(
   for (let i = 0; i < quota; i++) {
     const totalWeight = pool.reduce((sum, p) => sum + p.effectiveWeight, 0);
 
-    // crypto.getRandomValuesで安全な乱数生成
-    const randomBuffer = new Uint32Array(1);
-    crypto.getRandomValues(randomBuffer);
-    // 0-1の範囲に正規化してtotalWeightを掛ける
-    const randomValue = (randomBuffer[0] / 0x100000000) * totalWeight;
+    const randomValue = randomSource() * totalWeight;
 
     let cumulative = 0;
     let selectedIndex = pool.length - 1;
@@ -117,13 +123,24 @@ export function selectWinners(
   return winners;
 }
 
+function seededRandom(seed: string): () => number {
+  let counter = 0;
+  return () => {
+    const digest = createHash("sha256")
+      .update(`${seed}:${counter++}`)
+      .digest();
+    return digest.readUInt32BE(0) / 0x100000000;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // fetchCustomerMetafields - Batch fetch customer data from Shopify
 // ---------------------------------------------------------------------------
 
 /**
  * Fetch customer metafields in bulk using the nodes query.
- * Batches requests in groups of 250 with a 500ms delay between batches.
+ * Uses conservative 100-customer batches; shopifyGraphql handles bucket-aware
+ * THROTTLED retries.
  *
  * @param admin - Shopify Admin GraphQL client
  * @param customerIds - Array of Shopify customer GIDs
@@ -134,12 +151,26 @@ export async function fetchCustomerMetafields(
   customerIds: string[],
 ): Promise<Map<string, CustomerMetafieldData>> {
   const result = new Map<string, CustomerMetafieldData>();
-  const batchSize = 250;
+  const batchSize = 100;
 
   for (let i = 0; i < customerIds.length; i += batchSize) {
     const batch = customerIds.slice(i, i + batchSize);
 
-    const response = await admin.graphql(
+    const data = await shopifyGraphql<{
+      nodes: Array<{
+        id?: string;
+        tags?: string[];
+        state?: string;
+        lotteryApplies?: { value: string } | null;
+        permanentBan?: { value: string } | null;
+        weight?: { value: string } | null;
+        penaltyUntil?: { value: string } | null;
+        lineUserId?: { value: string } | null;
+        purchaseRight?: { value: string } | null;
+        purchasedDropIds?: { value: string } | null;
+      } | null>;
+    }>(
+      admin,
       `#graphql
         query customerNodes($ids: [ID!]!) {
           nodes(ids: $ids) {
@@ -162,18 +193,24 @@ export async function fetchCustomerMetafields(
               lineUserId: metafield(namespace: "nkf", key: "line_user_id") {
                 value
               }
+              purchaseRight: metafield(namespace: "nkf", key: "purchase_right") {
+                value
+              }
+              purchasedDropIds: metafield(namespace: "nkf", key: "purchased_drop_ids") {
+                value
+              }
             }
           }
         }`,
-      {
-        variables: { ids: batch },
-      },
+      { ids: batch },
     );
+    if (!Array.isArray(data.nodes) || data.nodes.length !== batch.length) {
+      throw new Error(
+        `Shopify returned an incomplete customer batch (${data.nodes?.length ?? 0}/${batch.length})`,
+      );
+    }
 
-    const json = await response.json();
-    const nodes = json.data?.nodes ?? [];
-
-    for (const node of nodes) {
+    for (const node of data.nodes) {
       if (!node?.id) continue;
 
       let lotteryApplies: LotteryApplyRecord[] = [];
@@ -199,6 +236,17 @@ export async function fetchCustomerMetafields(
       }
 
       const parsedWeight = parseInt(node.weight?.value ?? "", 10);
+      let purchasedDropIds: string[] = [];
+      try {
+        const parsed = JSON.parse(node.purchasedDropIds?.value ?? "[]");
+        if (Array.isArray(parsed)) {
+          purchasedDropIds = parsed.filter(
+            (value: unknown): value is string => typeof value === "string",
+          );
+        }
+      } catch {
+        purchasedDropIds = [];
+      }
       result.set(node.id, {
         weight: Number.isNaN(parsedWeight) ? 0 : parsedWeight,
         permanentBan: node.permanentBan?.value === "true",
@@ -207,13 +255,11 @@ export async function fetchCustomerMetafields(
         lotteryApplies,
         state: node.state ?? "DISABLED",
         lineUserId: node.lineUserId?.value ?? null,
+        purchaseRights: parsePurchaseRights(node.purchaseRight?.value),
+        purchasedDropIds,
       });
     }
 
-    // バッチ間のレートリミット対策 (最後のバッチは待たない)
-    if (i + batchSize < customerIds.length) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
   }
 
   return result;
@@ -234,21 +280,17 @@ export async function fetchCustomerMetafields(
  */
 export async function updateWinnerInShopify(
   admin: AdminGraphQL,
+  db: PrismaClient,
   winner: EnrichedApplicant,
+  purchaseExpiresAt = new Date(
+    Date.now() + PURCHASE_RIGHT_HOURS * 60 * 60 * 1000,
+  ),
 ): Promise<void> {
-  // lottery_appliesの該当エントリのstatusを"won"に更新
-  const updatedApplies = winner.lotteryApplies.map((entry) => {
-    if (entry.drop_id === winner.dropId && entry.status === "pending") {
-      return { ...entry, status: "won" };
-    }
-    return entry;
-  });
-
-  // purchase_rightの生成
-  const purchaseRight = createPurchaseRight(winner.dropId);
-
   // tagsAdd: NK_INVITE_READYタグを安全に追加（既存タグを上書きしない）
-  const tagResponse = await admin.graphql(
+  const tagData = await shopifyGraphql<{
+    tagsAdd: { userErrors: Array<{ field?: string[]; message?: string }> };
+  }>(
+    admin,
     `#graphql
       mutation tagsAdd($id: ID!, $tags: [String!]!) {
         tagsAdd(id: $id, tags: $tags) {
@@ -258,66 +300,14 @@ export async function updateWinnerInShopify(
           }
         }
       }`,
-    {
-      variables: {
-        id: winner.shopifyCustomerId,
-        tags: ["NK_INVITE_READY"],
-      },
-    },
+    { id: winner.shopifyCustomerId, tags: ["NK_INVITE_READY"] },
   );
+  throwOnUserErrors("tagsAdd", tagData.tagsAdd.userErrors);
 
-  const tagJson = await tagResponse.json();
-  if (tagJson.data?.tagsAdd?.userErrors?.length > 0) {
-    const errorMsg = tagJson.data.tagsAdd.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(
-      `Failed to add tags for ${winner.shopifyCustomerId}: ${errorMsg}`,
-    );
-  }
-
-  // metafieldsSet: lottery_applies + purchase_right
-  const metafieldResponse = await admin.graphql(
-    `#graphql
-      mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
-        metafieldsSet(metafields: $metafields) {
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-    {
-      variables: {
-        metafields: [
-          {
-            ownerId: winner.shopifyCustomerId,
-            namespace: "nkf",
-            key: "lottery_applies",
-            value: JSON.stringify(updatedApplies),
-            type: "json",
-          },
-          {
-            ownerId: winner.shopifyCustomerId,
-            namespace: "nkf",
-            key: "purchase_right",
-            value: purchaseRight,
-            type: "json",
-          },
-        ],
-      },
-    },
-  );
-
-  const metafieldJson = await metafieldResponse.json();
-  if (metafieldJson.data?.metafieldsSet?.userErrors?.length > 0) {
-    const errorMsg = metafieldJson.data.metafieldsSet.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(
-      `Failed to update metafields for ${winner.shopifyCustomerId}: ${errorMsg}`,
-    );
-  }
+  // The DB row already contains the fixed expiry. Rebuilding the whole
+  // projection preserves any entitlement for another active Drop.
+  void purchaseExpiresAt;
+  await syncCustomerLotteryProjection(admin, db, winner.shopifyCustomerId);
 }
 
 /**
@@ -329,50 +319,10 @@ export async function updateWinnerInShopify(
  */
 export async function updateLoserInShopify(
   admin: AdminGraphQL,
+  db: PrismaClient,
   loser: EnrichedApplicant,
 ): Promise<void> {
-  // lottery_appliesの該当エントリのstatusを"lost"に更新
-  const updatedApplies = loser.lotteryApplies.map((entry) => {
-    if (entry.drop_id === loser.dropId && entry.status === "pending") {
-      return { ...entry, status: "lost" };
-    }
-    return entry;
-  });
-
-  const response = await admin.graphql(
-    `#graphql
-      mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
-        metafieldsSet(metafields: $metafields) {
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-    {
-      variables: {
-        metafields: [
-          {
-            ownerId: loser.shopifyCustomerId,
-            namespace: "nkf",
-            key: "lottery_applies",
-            value: JSON.stringify(updatedApplies),
-            type: "json",
-          },
-        ],
-      },
-    },
-  );
-
-  const json = await response.json();
-  if (json.data?.metafieldsSet?.userErrors?.length > 0) {
-    const errorMsg = json.data.metafieldsSet.userErrors
-      .map((e: { field: string[]; message: string }) => e.message)
-      .join(", ");
-    throw new Error(
-      `Failed to update metafields for ${loser.shopifyCustomerId}: ${errorMsg}`,
-    );
-  }
+  await syncCustomerLotteryProjection(admin, db, loser.shopifyCustomerId);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,220 +380,531 @@ export async function executeDraw(
   dropId: string,
   options: DrawOptions,
 ): Promise<DrawResult> {
-  const quota = resolveQuota(options);
-  // Allocation windowのday情報 (未指定時はデフォルト1)
+  let quota = resolveQuota(options);
   const day = options.day ?? 1;
-  // Step 1: DBからpendingの応募レコードを取得
-  const pendingApplies = await db.lotteryApply.findMany({
-    where: { dropId, status: "pending" },
-  });
+  let isFinalDay =
+    !options.allocationPlan || day >= options.allocationPlan.length;
+  const now = new Date();
+  const leaseToken = randomUUID();
+  const leaseUntil = new Date(now.getTime() + 10 * 60 * 1000);
+  const newRandomSeed = randomBytes(32).toString("hex");
+  let draw;
 
-  if (pendingApplies.length === 0) {
-    // 応募者ゼロでも監査レコードは作成する
-    const draw = await db.lotteryDraw.create({
+  try {
+    draw = await db.lotteryDraw.create({
       data: {
         dropId,
         day,
+        isFinalDay,
         quotaRequested: quota,
         winnersSelected: 0,
         totalApplicants: 0,
-        status: "completed",
+        status: "processing",
+        leaseToken,
+        leaseUntil,
+        algorithmVersion: "weighted-v2",
+        randomSeed: newRandomSeed,
       },
     });
-
-    return {
-      drawId: draw.id,
-      dropId,
-      totalApplicants: 0,
-      winnersSelected: 0,
-      losersCount: 0,
-      status: "completed",
-      failedUpdates: 0,
-      notificationsSent: 0,
-      notificationsFailed: 0,
-      notificationsSkipped: 0,
-    };
-  }
-
-  // Step 2: Shopifyから顧客メタフィールドを一括取得
-  const uniqueCustomerIds = [
-    ...new Set(pendingApplies.map((a) => a.shopifyCustomerId)),
-  ];
-  const metafieldMap = await fetchCustomerMetafields(admin, uniqueCustomerIds);
-
-  // Step 3: BAN顧客を除外してEnrichedApplicant配列を構築
-  const enrichedApplicants: EnrichedApplicant[] = [];
-  const bannedDbIds: string[] = [];
-
-  for (const apply of pendingApplies) {
-    const meta = metafieldMap.get(apply.shopifyCustomerId);
-
-    if (!meta) {
-      // Shopify側にデータが見つからない場合はスキップ (ログ出力)
-      console.warn(
-        `[draw] Customer ${apply.shopifyCustomerId} not found in Shopify, skipping`,
-      );
-      continue;
+  } catch (error) {
+    if (
+      !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+      error.code !== "P2002"
+    ) {
+      throw error;
     }
 
-    if (meta.permanentBan) {
-      // BAN済み顧客はDBステータスも更新
-      bannedDbIds.push(apply.id);
-      continue;
-    }
-
-    // penalty期間中の顧客は抽選対象から除外
-    if (meta.penaltyUntil && new Date(meta.penaltyUntil) > new Date()) {
-      continue;
-    }
-
-    enrichedApplicants.push({
-      dbId: apply.id,
-      shopifyCustomerId: apply.shopifyCustomerId,
-      email: apply.email,
-      dropId: apply.dropId,
-      weight: meta.weight,
-      tags: meta.tags,
-      lotteryApplies: meta.lotteryApplies,
-      permanentBan: false,
-      state: meta.state,
+    const existing = await db.lotteryDraw.findUnique({
+      where: { dropId_day: { dropId, day } },
     });
-  }
+    if (!existing || existing.status === "completed") throw error;
 
-  // BAN済み顧客のDBレコードを"banned"に更新
-  if (bannedDbIds.length > 0) {
-    await db.lotteryApply.updateMany({
-      where: { id: { in: bannedDbIds } },
-      data: { status: "banned" },
+    const claimed = await db.lotteryDraw.updateMany({
+      where: {
+        id: existing.id,
+        status: { in: ["processing", "partial"] },
+        OR: [{ leaseUntil: null }, { leaseUntil: { lt: now } }],
+      },
+      data: {
+        status: "processing",
+        leaseToken,
+        leaseUntil,
+        lastError: null,
+      },
     });
+    if (claimed.count === 0) {
+      throw new Error(`DRAW_IN_PROGRESS:${dropId}:${day}`);
+    }
+    draw = { ...existing, leaseToken, leaseUntil, status: "processing" };
+    quota = existing.quotaRequested;
+    isFinalDay = existing.isFinalDay;
   }
-
-  // Step 4: 重み付き抽選の実行
-  const winners = selectWinners(enrichedApplicants, quota);
-  const winnerDbIds = new Set(winners.map((w) => w.dbId));
-  const losers = enrichedApplicants.filter((a) => !winnerDbIds.has(a.dbId));
-
-  // Step 5: 監査レコードの作成 (processing状態で開始)
-  const draw = await db.lotteryDraw.create({
-    data: {
-      dropId,
-      day,
-      quotaRequested: quota,
-      winnersSelected: winners.length,
-      totalApplicants: enrichedApplicants.length,
-      status: "processing",
-    },
-  });
 
   let failedUpdates = 0;
   let notificationsSent = 0;
   let notificationsFailed = 0;
   let notificationsSkipped = 0;
 
-  // Step 6: DBで当選者のステータスを更新
-  if (winners.length > 0) {
-    await db.lotteryApply.updateMany({
-      where: { id: { in: winners.map((w) => w.dbId) } },
-      data: { status: "won" },
+  const renewLease = async () => {
+    const renewed = await db.lotteryDraw.updateMany({
+      where: { id: draw.id, status: "processing", leaseToken },
+      data: { leaseUntil: new Date(Date.now() + 10 * 60 * 1000) },
     });
-  }
-
-  // Step 7: Shopifyで当選者を更新 (タグ・メタフィールド・購入権)
-  // Shopify更新に成功した当選者のみを通知対象にするためdbIdを収集
-  const successfulWinnerDbIds = new Set<string>();
-
-  if (winners.length > 0) {
-    const winnerResults = await processInBatches(
-      winners,
-      10,
-      (winner) => updateWinnerInShopify(admin, winner),
-      500,
-    );
-
-    for (const r of winnerResults) {
-      if (r.error) {
-        failedUpdates++;
-        console.error(
-          `[draw] Failed to update winner ${r.item.shopifyCustomerId}:`,
-          r.error.message,
-        );
-      } else {
-        successfulWinnerDbIds.add(r.item.dbId);
-      }
+    if (renewed.count !== 1) {
+      throw new Error(`DRAW_LEASE_LOST:${dropId}:${day}`);
     }
-  }
-
-  // Step 7.5: 当選者への通知メール送信
-  // Shopify更新失敗した当選者は通知対象から除外
-  if (successfulWinnerDbIds.size > 0) {
-    const winnersForNotification = winners
-      .filter((w) => successfulWinnerDbIds.has(w.dbId))
-      .map((w) => ({
-        shopifyCustomerId: w.shopifyCustomerId,
-        email: w.email,
-        dropId: w.dropId,
-        drawId: draw.id,
-        state: metafieldMap.get(w.shopifyCustomerId)?.state ?? "DISABLED",
-        lineUserId:
-          metafieldMap.get(w.shopifyCustomerId)?.lineUserId ?? undefined,
-      }));
-
-    const notificationResult = await sendWinnerNotifications(
-      admin,
-      db,
-      winnersForNotification,
-    );
-
-    notificationsSent = notificationResult.sent;
-    notificationsFailed = notificationResult.failed;
-    notificationsSkipped = notificationResult.skipped;
-  }
-
-  // Step 8: DBで落選者のステータスを更新
-  if (losers.length > 0) {
-    await db.lotteryApply.updateMany({
-      where: { id: { in: losers.map((l) => l.dbId) } },
-      data: { status: "lost" },
-    });
-  }
-
-  // Step 9: Shopifyで落選者を更新 (メタフィールドのstatus変更)
-  if (losers.length > 0) {
-    const loserResults = await processInBatches(
-      losers,
-      10,
-      (loser) => updateLoserInShopify(admin, loser),
-      500,
-    );
-
-    for (const r of loserResults) {
-      if (r.error) {
-        failedUpdates++;
-        console.error(
-          `[draw] Failed to update loser ${r.item.shopifyCustomerId}:`,
-          r.error.message,
-        );
-      }
-    }
-  }
-
-  // Step 10: 監査レコードのステータスを最終更新
-  const finalStatus = failedUpdates > 0 ? "partial" : "completed";
-  await db.lotteryDraw.update({
-    where: { id: draw.id },
-    data: { status: finalStatus },
-  });
-
-  return {
-    drawId: draw.id,
-    dropId,
-    totalApplicants: enrichedApplicants.length,
-    winnersSelected: winners.length,
-    losersCount: losers.length,
-    status: finalStatus,
-    failedUpdates,
-    notificationsSent,
-    notificationsFailed,
-    notificationsSkipped,
   };
+
+  try {
+    await renewLease();
+    const applications = await db.lotteryApply.findMany({
+      where: {
+        dropId,
+        OR: [
+          { status: "pending" },
+          {
+            drawId: draw.id,
+            status: {
+              in: ["winner_processing", "loser_processing", "won", "lost"],
+            },
+          },
+        ],
+      },
+    });
+    const totalApplicants = await db.lotteryApply.count({ where: { dropId } });
+    const customerIds = [
+      ...new Set(
+        applications.flatMap((application) =>
+          application.shopifyCustomerId
+            ? [application.shopifyCustomerId]
+            : [],
+        ),
+      ),
+    ];
+    const metafieldMap = await fetchCustomerMetafields(admin, customerIds);
+
+    const toEnriched = (
+      application: (typeof applications)[number],
+    ): EnrichedApplicant | null => {
+      if (!application.shopifyCustomerId) return null;
+      const meta = metafieldMap.get(application.shopifyCustomerId);
+      if (!meta) return null;
+      return {
+        dbId: application.id,
+        shopifyCustomerId: application.shopifyCustomerId,
+        email: application.email,
+        dropId: application.dropId,
+        weight: meta.weight,
+        tags: meta.tags,
+        lotteryApplies: meta.lotteryApplies,
+        permanentBan: meta.permanentBan,
+        state: meta.state,
+      };
+    };
+
+    const eligiblePending: EnrichedApplicant[] = [];
+    for (const application of applications.filter(
+      (candidate) => candidate.status === "pending",
+    )) {
+      const enriched = toEnriched(application);
+      if (!enriched) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: {
+            status: "ineligible",
+            drawId: draw.id,
+            lastError: "SHOPIFY_CUSTOMER_NOT_FOUND",
+          },
+        });
+        continue;
+      }
+      const meta = metafieldMap.get(enriched.shopifyCustomerId)!;
+      if (meta.permanentBan) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: { status: "banned", drawId: draw.id, lastError: null },
+        });
+        continue;
+      }
+      if (meta.penaltyUntil && new Date(meta.penaltyUntil) > now) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: {
+            status: "ineligible",
+            drawId: draw.id,
+            lastError: "PENALTY_ACTIVE_AT_DRAW",
+          },
+        });
+        continue;
+      }
+      eligiblePending.push(enriched);
+    }
+
+    const processWinner = async (
+      winner: EnrichedApplicant,
+      purchaseExpiresAt: Date,
+    ) => {
+      try {
+        await renewLease();
+        await updateWinnerInShopify(admin, db, winner, purchaseExpiresAt);
+        await renewLease();
+        const committed = await db.lotteryApply.updateMany({
+          where: {
+            id: winner.dbId,
+            drawId: draw.id,
+            status: "winner_processing",
+          },
+          data: {
+            status: "won",
+            notificationStatus: "pending",
+            notificationReadyAt: new Date(),
+            lastError: null,
+          },
+        });
+        if (committed.count !== 1) {
+          throw new Error(`WINNER_STATE_FENCE_LOST:${winner.dbId}`);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("DRAW_LEASE_LOST")) throw error;
+        failedUpdates++;
+        await db.lotteryApply.updateMany({
+          where: { id: winner.dbId, drawId: draw.id, status: "winner_processing" },
+          data: { lastError: message },
+        });
+      }
+    };
+
+    // Recover ambiguous winner writes before selecting anyone else.
+    for (const application of applications.filter(
+      (candidate) =>
+        candidate.drawId === draw.id &&
+        candidate.status === "winner_processing",
+    )) {
+      const enriched = toEnriched(application);
+      if (!enriched) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: {
+            status: "ineligible",
+            lastError: "SHOPIFY_CUSTOMER_NOT_FOUND_AFTER_SELECTION",
+          },
+        });
+        continue;
+      }
+      const purchaseExpiresAt =
+        application.purchaseExpiresAt ??
+        new Date(now.getTime() + PURCHASE_RIGHT_HOURS * 60 * 60 * 1000);
+      if (!application.purchaseExpiresAt) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: {
+            purchaseExpiresAt,
+            selectionCommittedAt:
+              application.selectionCommittedAt ??
+              application.wonAt ??
+              now,
+          },
+        });
+      } else if (!application.selectionCommittedAt) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: { selectionCommittedAt: application.wonAt ?? now },
+        });
+      }
+      await processWinner(enriched, purchaseExpiresAt);
+    }
+
+    const committedSelectionCount = await db.lotteryApply.count({
+      where: { drawId: draw.id, selectionCommittedAt: { not: null } },
+    });
+    const selectionFinalized = draw.selectionFinalizedAt !== null;
+    const remainingSlots = selectionFinalized
+      ? 0
+      : Math.max(0, quota - committedSelectionCount);
+    const selectionSeed = draw.randomSeed ?? newRandomSeed;
+    const stableEligiblePending = [...eligiblePending].sort((a, b) =>
+      a.dbId.localeCompare(b.dbId),
+    );
+    const computedSnapshotHash = createHash("sha256")
+      .update(
+        JSON.stringify(
+          {
+            algorithm: "weighted-v2",
+            dropId,
+            day,
+            quota,
+            allocationPlan: options.allocationPlan ?? null,
+            candidates: stableEligiblePending.map((candidate) => ({
+              id: candidate.dbId,
+              weight: candidate.weight,
+            })),
+          },
+        ),
+      )
+      .digest("hex");
+    if (
+      !selectionFinalized &&
+      draw.eligibleSnapshotHash &&
+      draw.eligibleSnapshotHash !== computedSnapshotHash
+    ) {
+      throw new Error(
+        `DRAW_ELIGIBLE_SNAPSHOT_CHANGED_REQUIRES_MANUAL_REVIEW:${dropId}:${day}`,
+      );
+    }
+    const eligibleSnapshotHash =
+      draw.eligibleSnapshotHash ?? computedSnapshotHash;
+    const selected = selectWinners(
+      stableEligiblePending,
+      remainingSlots,
+      seededRandom(selectionSeed),
+    );
+    const fixedWinners = selected.map((winner) => {
+      const wonAt = new Date();
+      return {
+        winner,
+        wonAt,
+        purchaseExpiresAt: new Date(
+          wonAt.getTime() + PURCHASE_RIGHT_HOURS * 60 * 60 * 1000,
+        ),
+      };
+    });
+    if (!selectionFinalized) {
+      await renewLease();
+      await db.$transaction(async (tx) => {
+        for (const fixed of fixedWinners) {
+          const claimed = await tx.lotteryApply.updateMany({
+            where: { id: fixed.winner.dbId, status: "pending" },
+            data: {
+              status: "winner_processing",
+              drawId: draw.id,
+              wonAt: fixed.wonAt,
+              selectionCommittedAt: fixed.wonAt,
+              purchaseExpiresAt: fixed.purchaseExpiresAt,
+              processingAttempts: { increment: 1 },
+              lastError: null,
+            },
+          });
+          if (claimed.count !== 1) {
+            throw new Error(`WINNER_CLAIM_CONFLICT:${fixed.winner.dbId}`);
+          }
+        }
+        const finalizedSelection = await tx.lotteryDraw.updateMany({
+          where: {
+            id: draw.id,
+            status: "processing",
+            leaseToken,
+            selectionFinalizedAt: null,
+          },
+          data: {
+            algorithmVersion: "weighted-v2",
+            randomSeed: selectionSeed,
+            eligibleSnapshotHash,
+            selectionFinalizedAt: new Date(),
+            initialSelectionCount:
+              committedSelectionCount + fixedWinners.length,
+          },
+        });
+        if (finalizedSelection.count !== 1) {
+          throw new Error(`DRAW_SELECTION_FENCE_LOST:${dropId}:${day}`);
+        }
+      });
+    }
+
+    for (const fixed of fixedWinners) {
+      await processWinner(fixed.winner, fixed.purchaseExpiresAt);
+    }
+
+    // Notify only winners that have not already reached at least one channel.
+    const notifyRows = await db.lotteryApply.findMany({
+      where: {
+        drawId: draw.id,
+        status: "won",
+        OR: [
+          { notificationStatus: null },
+          { notificationStatus: { in: ["pending", "failed"] } },
+        ],
+      },
+    });
+    for (const application of notifyRows) {
+      await renewLease();
+      const enriched = toEnriched(application);
+      if (!enriched) continue;
+      try {
+        const notificationResult = await sendWinnerNotifications(admin, db, [
+          {
+            shopifyCustomerId: enriched.shopifyCustomerId,
+            email: enriched.email,
+            dropId: enriched.dropId,
+            drawId: draw.id,
+            state: enriched.state,
+            lineUserId:
+              metafieldMap.get(enriched.shopifyCustomerId)?.lineUserId ??
+              undefined,
+          },
+        ]);
+        notificationsSent += notificationResult.sent;
+        notificationsFailed += notificationResult.failed;
+        notificationsSkipped += notificationResult.skipped;
+        await renewLease();
+        await db.lotteryApply.updateMany({
+          where: { id: application.id, drawId: draw.id, status: "won" },
+          data: {
+            notificationStatus:
+              notificationResult.sent > 0
+                ? "sent"
+                : notificationResult.manualRequired > 0
+                  ? "manual_required"
+                : notificationResult.skipped > 0
+                  ? "manual_required"
+                  : "failed",
+          },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("DRAW_LEASE_LOST")) throw error;
+        notificationsFailed++;
+        await db.lotteryApply.updateMany({
+          where: { id: application.id, drawId: draw.id, status: "won" },
+          data: {
+            notificationStatus: "failed",
+            lastError: message,
+          },
+        });
+      }
+    }
+
+    const unresolvedWinners = await db.lotteryApply.count({
+      where: { drawId: draw.id, status: "winner_processing" },
+    });
+
+    // Non-winners stay pending until the last allocation day.
+    if (unresolvedWinners === 0 && isFinalDay) {
+      const finalLosers = eligiblePending.filter(
+        (candidate) => !selected.some((winner) => winner.dbId === candidate.dbId),
+      );
+      await db.$transaction(async (tx) => {
+        for (const loser of finalLosers) {
+          const claimed = await tx.lotteryApply.updateMany({
+            where: { id: loser.dbId, status: "pending" },
+            data: {
+              status: "loser_processing",
+              drawId: draw.id,
+              processingAttempts: { increment: 1 },
+              lastError: null,
+            },
+          });
+          if (claimed.count !== 1) {
+            throw new Error(`LOSER_CLAIM_CONFLICT:${loser.dbId}`);
+          }
+        }
+      });
+    }
+
+    const loserRows = await db.lotteryApply.findMany({
+      where: { drawId: draw.id, status: "loser_processing" },
+    });
+    for (const application of loserRows) {
+      await renewLease();
+      const loser = toEnriched(application);
+      if (!loser) {
+        await db.lotteryApply.update({
+          where: { id: application.id },
+          data: {
+            status: "ineligible",
+            lastError: "SHOPIFY_CUSTOMER_NOT_FOUND_DURING_LOSER_UPDATE",
+          },
+        });
+        continue;
+      }
+      try {
+        await updateLoserInShopify(admin, db, loser);
+        await renewLease();
+        const committed = await db.lotteryApply.updateMany({
+          where: { id: loser.dbId, drawId: draw.id, status: "loser_processing" },
+          data: { status: "lost", lastError: null },
+        });
+        if (committed.count !== 1) {
+          throw new Error(`LOSER_STATE_FENCE_LOST:${loser.dbId}`);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("DRAW_LEASE_LOST")) throw error;
+        failedUpdates++;
+        await db.lotteryApply.updateMany({
+          where: { id: loser.dbId, drawId: draw.id, status: "loser_processing" },
+          data: {
+            lastError: message,
+          },
+        });
+      }
+    }
+
+    const [winnersSelected, losersCount, unresolvedUpdates, failedNotifies] =
+      await Promise.all([
+        db.lotteryApply.count({
+          where: { drawId: draw.id, selectionCommittedAt: { not: null } },
+        }),
+        db.lotteryApply.count({ where: { drawId: draw.id, status: "lost" } }),
+        db.lotteryApply.count({
+          where: {
+            drawId: draw.id,
+            status: { in: ["winner_processing", "loser_processing"] },
+          },
+        }),
+        db.lotteryApply.count({
+          where: {
+            drawId: draw.id,
+            status: "won",
+            OR: [
+              { notificationStatus: null },
+              { notificationStatus: { in: ["pending", "failed"] } },
+            ],
+          },
+        }),
+      ]);
+    const finalStatus =
+      unresolvedUpdates > 0 || failedNotifies > 0 ? "partial" : "completed";
+
+    const finalized = await db.lotteryDraw.updateMany({
+      where: { id: draw.id, leaseToken },
+      data: {
+        status: finalStatus,
+        quotaRequested: quota,
+        winnersSelected,
+        totalApplicants,
+        completedAt: finalStatus === "completed" ? new Date() : null,
+        leaseToken: null,
+        leaseUntil: null,
+        lastError: null,
+      },
+    });
+    if (finalized.count !== 1) {
+      throw new Error(`DRAW_LEASE_LOST_AT_FINALIZE:${dropId}:${day}`);
+    }
+
+    return {
+      drawId: draw.id,
+      dropId,
+      totalApplicants,
+      winnersSelected,
+      losersCount,
+      status: finalStatus,
+      failedUpdates,
+      notificationsSent,
+      notificationsFailed,
+      notificationsSkipped,
+    };
+  } catch (error) {
+    await db.lotteryDraw.updateMany({
+      where: { id: draw.id, leaseToken },
+      data: {
+        status: "partial",
+        leaseToken: null,
+        leaseUntil: null,
+        lastError: error instanceof Error ? error.message : String(error),
+      },
+    });
+    throw error;
+  }
 }

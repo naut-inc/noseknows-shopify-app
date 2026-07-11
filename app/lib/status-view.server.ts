@@ -7,6 +7,7 @@
  */
 
 import type { AdminGraphQL, LotteryApplyRecord, PurchaseRight } from "./types.server";
+import { parsePurchaseRights } from "./purchase-right.server";
 import type { MemberState } from "./customer-state.server";
 
 /** Single notification log entry (stored on customer metafield). */
@@ -170,6 +171,7 @@ export interface ParsedCustomerFields {
   penaltyUntil: string | null;
   purchasedDropIds: string[];
   purchaseRight: PurchaseRight | null;
+  purchaseRights: PurchaseRight[];
   lotteryApplies: LotteryApplyRecord[];
   fragment: string | null;
   verified: boolean;
@@ -205,17 +207,13 @@ export function parseCustomerFields(
     }
   }
 
-  let purchaseRight: PurchaseRight | null = null;
-  if (
-    customer.purchaseRight?.value &&
-    customer.purchaseRight.value !== "null"
-  ) {
-    try {
-      purchaseRight = JSON.parse(customer.purchaseRight.value);
-    } catch {
-      purchaseRight = null;
-    }
-  }
+  const rights = parsePurchaseRights(customer.purchaseRight?.value).sort(
+    (a, b) => a.expires_at.localeCompare(b.expires_at),
+  );
+  const purchaseRight: PurchaseRight | null =
+    rights.find((right) => new Date(right.expires_at) > new Date()) ??
+    rights.at(-1) ??
+    null;
 
   let notificationLog: NotificationLogEntry[] = [];
   if (customer.notificationLog?.value) {
@@ -233,6 +231,7 @@ export function parseCustomerFields(
     penaltyUntil: customer.penaltyUntil?.value || null,
     purchasedDropIds,
     purchaseRight,
+    purchaseRights: rights,
     lotteryApplies,
     fragment: customer.fragment?.value || null,
     verified: customer.verified?.value === "true",

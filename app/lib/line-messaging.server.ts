@@ -3,6 +3,8 @@
  * Sends push messages to verified customers via LINE.
  */
 
+import { createHash, randomUUID } from "node:crypto";
+
 export interface LineTextMessage {
   type: "text";
   text: string;
@@ -23,14 +25,12 @@ export interface LineMessageResult {
 export async function sendLinePushMessage(
   lineUserId: string,
   messages: LineTextMessage[],
+  retryKey: string = randomUUID(),
 ): Promise<LineMessageResult> {
   const token = process.env.LINE_MESSAGING_TOKEN;
   if (!token) {
     return { sent: false, error: "LINE_MESSAGING_TOKEN not configured" };
   }
-
-  // UUID v4相当のretry keyで冪等性を確保
-  const retryKey = crypto.randomUUID();
 
   const response = await fetch("https://api.line.me/v2/bot/message/push", {
     method: "POST",
@@ -46,12 +46,27 @@ export async function sendLinePushMessage(
   });
 
   if (!response.ok) {
+    // LINE returns 409 when the same X-Line-Retry-Key was already accepted.
+    // Treat it as delivered so a crash-after-send retry can close its outbox.
+    if (response.status === 409) return { sent: true };
     const body = await response.text();
     console.error(`[line] Push message failed: ${response.status} ${body}`);
     return { sent: false, error: `LINE API error: ${response.status}` };
   }
 
   return { sent: true };
+}
+
+/** Build a stable UUID-shaped LINE retry key for a durable event key. */
+export function createLineRetryKey(eventKey: string): string {
+  const hex = createHash("sha256").update(eventKey).digest("hex").slice(0, 32);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join("-");
 }
 
 /**

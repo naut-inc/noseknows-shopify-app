@@ -99,6 +99,8 @@ export interface SendWinnerNotificationEmailArgs {
   subject: string;
   /** Plain text body (built by caller via builder function). */
   text: string;
+  /** Stable provider key for retry-safe delivery. */
+  idempotencyKey?: string;
 }
 
 /**
@@ -122,12 +124,17 @@ export async function sendWinnerNotificationEmail(
   const resend = new Resend(apiKey);
 
   try {
-    const { data, error } = await resend.emails.send({
-      from: `NOSE KNOWS <${fromAddress}>`,
-      to: args.to,
-      subject: args.subject,
-      text: args.text,
-    });
+    const { data, error } = await resend.emails.send(
+      {
+        from: `NOSE KNOWS <${fromAddress}>`,
+        to: args.to,
+        subject: args.subject,
+        text: args.text,
+      },
+      args.idempotencyKey
+        ? { idempotencyKey: args.idempotencyKey }
+        : undefined,
+    );
 
     if (error) {
       return { ok: false, error: error.message ?? "RESEND_SEND_FAILED" };

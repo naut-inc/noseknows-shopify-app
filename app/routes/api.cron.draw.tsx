@@ -6,12 +6,13 @@
  * CRON_SECRETによる認証が必須。
  */
 
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import type { ActionFunctionArgs } from "react-router";
 import { unauthenticated } from "../shopify.server";
 import db from "../db.server";
 import { executeDraw } from "../lib/lottery-draw.server";
+import { shopifyGraphql } from "../lib/shopify-graphql.server";
+import { verifyCronRequest } from "../lib/cron-auth.server";
 
 /** JSON response helper with explicit status codes */
 function jsonResponse(
@@ -20,7 +21,7 @@ function jsonResponse(
 ): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 }
 
@@ -28,32 +29,12 @@ function jsonResponse(
  * Verify CRON_SECRET using timing-safe comparison.
  * Authorizationヘッダーの"Bearer <token>"形式を検証。
  */
-function verifyCronSecret(request: Request): boolean {
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret) {
-    console.error("[draw] CRON_SECRET is not configured");
-    return false;
-  }
-
-  const authHeader = request.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) {
-    return false;
-  }
-
-  const token = authHeader.slice(7);
-
-  // タイミング攻撃対策: HMAC化して長さを揃え、一定時間で比較
-  const hmac = (data: string) =>
-    createHmac("sha256", "nk-cron").update(data).digest();
-  return timingSafeEqual(hmac(token), hmac(cronSecret));
-}
-
 /**
  * POST handler for /api/cron/draw
  */
 export const action = async ({ request }: ActionFunctionArgs) => {
   // 1. CRON_SECRET認証
-  if (!verifyCronSecret(request)) {
+  if (!verifyCronRequest(request, "draw")) {
     return jsonResponse({ ok: false, error: "UNAUTHORIZED" }, 401);
   }
 
@@ -139,7 +120,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const { admin } = await unauthenticated.admin(shopDomain);
 
     // 4. 商品の存在確認
-    const productResponse = await admin.graphql(
+    const productData = await shopifyGraphql<{
+      product: { id: string; status: string } | null;
+    }>(admin,
       `#graphql
         query productById($id: ID!) {
           product(id: $id) {
@@ -147,13 +130,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             status
           }
         }`,
-      {
-        variables: { id: dropId },
-      },
+      { id: dropId },
     );
-
-    const productJson = await productResponse.json();
-    if (!productJson.data?.product) {
+    if (!productData.product) {
       return jsonResponse({ ok: false, error: "INVALID_DROP_ID" }, 400);
     }
 

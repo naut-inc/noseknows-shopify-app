@@ -2,7 +2,23 @@
   "crons": [
     {
       "path": "/api/cron/draw-pending",
-      "schedule": "0 13 * * *"
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/reconcile-pending",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/process-webhooks",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/process-notifications",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/process-applications",
+      "schedule": "*/5 * * * *"
     }
   ]
 }

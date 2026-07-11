@@ -15,12 +15,16 @@ import {
   type NotificationLogEntry,
   type PurchaseHistoryEntry,
 } from "../lib/status-view.server";
+import { shopifyGraphql } from "../lib/shopify-graphql.server";
 
 /** JSON response helper */
 function jsonResponse(data: Record<string, unknown>): Response {
   return new Response(JSON.stringify(data), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -48,6 +52,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     fragment: null,
     purchased_drop_ids: [] as string[],
     purchase_right: null as PurchaseRight | null,
+    purchase_rights: [] as PurchaseRight[],
     penalty_until: null as string | null,
     tags: [] as string[],
     verified: false,
@@ -68,7 +73,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ? loggedInCustomerId
       : `gid://shopify/Customer/${loggedInCustomerId}`;
 
-    const response = await admin.graphql(
+    const data = await shopifyGraphql<{
+      customer: CustomerStatusResult | null;
+    }>(
+      admin,
       `#graphql
         query customerLotteryStatus($id: ID!) {
           customer(id: $id) {
@@ -85,11 +93,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
             notificationLog: metafield(namespace: "nkf", key: "notification_log") { value }
           }
         }`,
-      { variables: { id: customerGid } },
+      { id: customerGid },
     );
-
-    const json = await response.json();
-    const customer = json.data?.customer as CustomerStatusResult | null;
+    const customer = data.customer;
 
     if (!customer) {
       return jsonResponse(emptyResponse);
@@ -121,6 +127,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       fragment: parsed.fragment,
       purchased_drop_ids: parsed.purchasedDropIds,
       purchase_right: parsed.purchaseRight,
+      purchase_rights: parsed.purchaseRights,
       penalty_until: parsed.penaltyUntil,
       tags: parsed.tags,
       verified: parsed.verified,

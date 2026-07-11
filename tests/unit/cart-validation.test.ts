@@ -35,12 +35,13 @@ function mockLine(
 function createInput(
   overrides: {
     customer?: CartValidationsGenerateRunInput["cart"]["buyerIdentity"]["customer"];
-    currentTimestamp?: CartValidationsGenerateRunInput["cart"]["currentTimestamp"];
     lines?: CartValidationsGenerateRunInput["cart"]["lines"];
     locale?: string;
+    shopDate?: string;
   } = {},
 ): CartValidationsGenerateRunInput {
   return {
+    shop: { localTime: { date: overrides.shopDate ?? "2026-02-25" } },
     localization: {
       language: {
         isoCode: overrides.locale ?? "EN",
@@ -50,7 +51,6 @@ function createInput(
       buyerIdentity: {
         customer: overrides.customer === undefined ? null : overrides.customer,
       },
-      currentTimestamp: overrides.currentTimestamp ?? null,
       lines: overrides.lines ?? [],
     },
   };
@@ -74,6 +74,7 @@ function validPurchaseRightJson(overrides: {
   return JSON.stringify({
     drop_id: overrides.drop_id ?? "gid://shopify/Product/1",
     expires_at: overrides.expires_at ?? "2026-02-26T00:00:00.000Z",
+    expires_on: "2026-02-26",
     quota: overrides.quota ?? 1,
   });
 }
@@ -142,27 +143,7 @@ describe("Cart Validation Function", () => {
     expect(firstErrorMessage(result)).toContain("permission");
   });
 
-  // Case 4: 期限切れ
-  it("blocks customer with expired purchase_right", () => {
-    const input = createInput({
-      customer: {
-        purchaseRight: {
-          value: validPurchaseRightJson({
-            expires_at: "2026-02-24T00:00:00.000Z",
-          }),
-        },
-        numberOfOrders: 0,
-      },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
-      lines: [mockLine()],
-    });
-    const result = cartValidationsGenerateRun(input);
-
-    expect(result.operations).toHaveLength(1);
-    expect(firstErrorMessage(result)).toContain("expired");
-  });
-
-  // Case 5: quota超過
+  // Case 4: quota超過
   it("blocks customer exceeding quota", () => {
     const input = createInput({
       customer: {
@@ -171,7 +152,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(), mockLine()], // 2個 > quota 1
     });
     const result = cartValidationsGenerateRun(input);
@@ -189,7 +169,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(3)], // 1行で3個 > quota 2
     });
     const result = cartValidationsGenerateRun(input);
@@ -207,12 +186,72 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
 
     expect(result.operations).toHaveLength(0);
+  });
+
+  it("blocks an expired right using Shopify's trusted local date", () => {
+    const input = createInput({
+      shopDate: "2026-02-27",
+      customer: {
+        purchaseRight: { value: validPurchaseRightJson() },
+        numberOfOrders: 0,
+      },
+      lines: [mockLine()],
+    });
+
+    expect(firstErrorMessage(cartValidationsGenerateRun(input))).toContain(
+      "expired",
+    );
+  });
+
+  it("does not expire a legacy UTC right early before server rotation", () => {
+    const input = createInput({
+      shopDate: "2026-07-12",
+      customer: {
+        numberOfOrders: 0,
+        purchaseRight: {
+          value: JSON.stringify({
+            drop_id: "gid://shopify/Product/1",
+            expires_at: "2026-07-11T16:00:00.000Z",
+            quota: 1,
+          }),
+        },
+      },
+      lines: [mockLine()],
+    });
+
+    expect(cartValidationsGenerateRun(input).operations).toEqual([]);
+  });
+
+  it("preserves independent rights for two Drops but rejects a mixed order", () => {
+    const rights = [
+      JSON.parse(validPurchaseRightJson({ drop_id: "gid://shopify/Product/1" })),
+      JSON.parse(validPurchaseRightJson({ drop_id: "gid://shopify/Product/2" })),
+    ];
+    const customer = {
+      purchaseRight: { value: JSON.stringify(rights) },
+      numberOfOrders: 0,
+    };
+
+    expect(
+      cartValidationsGenerateRun(
+        createInput({ customer, lines: [mockLine(1, rights[1].drop_id)] }),
+      ).operations,
+    ).toHaveLength(0);
+    expect(
+      firstErrorMessage(
+        cartValidationsGenerateRun(
+          createInput({
+            customer,
+            lines: [mockLine(1, rights[0].drop_id), mockLine(1, rights[1].drop_id)],
+          }),
+        ),
+      ),
+    ).toContain("covered");
   });
 
   // Case 6b: quota内の複数アイテム -> 通過
@@ -224,7 +263,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(2), mockLine(1)], // 合計3 = quota 3
     });
     const result = cartValidationsGenerateRun(input);
@@ -232,27 +270,7 @@ describe("Cart Validation Function", () => {
     expect(result.operations).toHaveLength(0);
   });
 
-  // Case 7: _nk_nowがない場合 -> 期限チェックをスキップ（Reconcile cronで失効処理するため二重防御不要）
-  it("skips expiry check when _nk_now is not set (reconcile cron handles expiration)", () => {
-    const input = createInput({
-      customer: {
-        purchaseRight: {
-          value: validPurchaseRightJson({
-            expires_at: "2026-02-24T00:00:00.000Z",
-          }),
-        },
-        numberOfOrders: 0,
-      },
-      currentTimestamp: null, // _nk_nowなし
-      lines: [mockLine()],
-    });
-    const result = cartValidationsGenerateRun(input);
-
-    // _nk_nowがなければ期限チェックをスキップし、他のバリデーションのみ実行
-    expect(result.operations).toHaveLength(0);
-  });
-
-  // Case 8: カートが空
+  // Case 7: カートが空
   it("allows empty cart (no validation needed)", () => {
     const input = createInput({
       customer: null,
@@ -287,28 +305,7 @@ describe("Cart Validation Function", () => {
     expect(firstErrorMessage(result)).toContain("購入権限");
   });
 
-  // Case 9b: ローカライズ（日本語 - 期限切れ）
-  it("returns Japanese expired message for ja locale", () => {
-    const input = createInput({
-      customer: {
-        purchaseRight: {
-          value: validPurchaseRightJson({
-            expires_at: "2026-02-24T00:00:00.000Z",
-          }),
-        },
-        numberOfOrders: 0,
-      },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
-      lines: [mockLine()],
-      locale: "JA",
-    });
-    const result = cartValidationsGenerateRun(input);
-
-    expect(result.operations).toHaveLength(1);
-    expect(firstErrorMessage(result)).toContain("有効期限");
-  });
-
-  // Case 9c: ローカライズ（日本語 - quota超過）
+  // Case 8b: ローカライズ（日本語 - quota超過）
   it("returns Japanese quota message for ja locale", () => {
     const input = createInput({
       customer: {
@@ -317,7 +314,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(), mockLine()],
       locale: "JA",
     });
@@ -340,25 +336,6 @@ describe("Cart Validation Function", () => {
     expect(firstErrorMessage(result)).toContain("permission");
   });
 
-  // ちょうど期限切れの境界値テスト
-  it("allows purchase when timestamp equals expires_at exactly", () => {
-    const sameTime = "2026-02-26T00:00:00.000Z";
-    const input = createInput({
-      customer: {
-        purchaseRight: {
-          value: validPurchaseRightJson({ expires_at: sameTime }),
-        },
-        numberOfOrders: 0,
-      },
-      currentTimestamp: { value: sameTime },
-      lines: [mockLine()],
-    });
-    const result = cartValidationsGenerateRun(input);
-
-    // 同一時刻は期限切れではない（">" で比較しているため）
-    expect(result.operations).toHaveLength(0);
-  });
-
   // quotaが未設定の場合 -> parsePurchaseRightがnullを返すためブロック
   it("blocks when quota is missing from purchase_right", () => {
     const input = createInput({
@@ -372,7 +349,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
@@ -395,7 +371,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
@@ -417,7 +392,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
@@ -439,7 +413,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
@@ -461,7 +434,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine()],
     });
     const result = cartValidationsGenerateRun(input);
@@ -481,7 +453,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(1, "gid://shopify/Product/42")],
     });
     const result = cartValidationsGenerateRun(input);
@@ -500,7 +471,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(1, "gid://shopify/Product/99")],
     });
     const result = cartValidationsGenerateRun(input);
@@ -521,7 +491,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [
         mockLine(1, "gid://shopify/Product/42"),
         mockLine(1, "gid://shopify/Product/99"),
@@ -544,7 +513,6 @@ describe("Cart Validation Function", () => {
         },
         numberOfOrders: 0,
       },
-      currentTimestamp: { value: "2026-02-25T00:00:00.000Z" },
       lines: [mockLine(1, "gid://shopify/Product/99")],
       locale: "JA",
     });

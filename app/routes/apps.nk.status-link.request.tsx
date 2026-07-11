@@ -26,8 +26,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import {
-  checkRateLimit,
-  recordRateLimitHits,
+  consumeRateLimits,
   RATE_LIMITS,
 } from "../lib/rate-limit.server";
 import {
@@ -43,7 +42,10 @@ import { sendStatusLinkEmail, formatExpiresAtJst } from "../lib/email.server";
 function jsonResponse(data: Record<string, unknown>): Response {
   return new Response(JSON.stringify(data), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -99,34 +101,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: false, error: "INVALID_EMAIL" });
   }
 
-  // 3d. IPレート制限 (チェックのみ、成功時にまとめて記録)
-  const clientIp =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    request.headers.get("cf-connecting-ip") ||
-    "unknown";
-  const ipKey = `ip:status-link:${clientIp}`;
-  const ipAllowed = await checkRateLimit(
-    db,
-    ipKey,
-    RATE_LIMITS.IP.maxCount,
-    RATE_LIMITS.IP.windowMs,
-  );
-  if (!ipAllowed) {
-    return jsonResponse({ ok: false, error: "RATE_LIMITED" });
-  }
-
-  // 3e. Emailレート制限
+  // 3d. App Proxyで共有されるShopify出口IPではなく、emailで制限。
+  const shop = new URL(request.url).searchParams.get("shop") ?? "unknown";
   const emailKey = email ? `email:status-link:${email}` : null;
-  if (emailKey) {
-    const emailAllowed = await checkRateLimit(
-      db,
-      emailKey,
-      RATE_LIMITS.EMAIL.maxCount,
-      RATE_LIMITS.EMAIL.windowMs,
-    );
-    if (!emailAllowed) {
-      return jsonResponse({ ok: false, error: "RATE_LIMITED" });
-    }
+  const rateLimitRules = [
+    { key: `proxy-circuit:status-link:${shop}`, ...RATE_LIMITS.PROXY_CIRCUIT },
+    ...(emailKey ? [{ key: emailKey, ...RATE_LIMITS.EMAIL }] : []),
+  ];
+  if (!(await consumeRateLimits(db, rateLimitRules))) {
+    return jsonResponse({ ok: false, error: "RATE_LIMITED" });
   }
 
   // --- Validation ---
@@ -137,15 +120,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // --- Lookup & Send (best-effort, enumeration-safe) ---
   try {
     const existingCustomer = await findCustomerByEmail(admin, email);
-
-    // 全チェック通過後にレート制限を記録 (存在有無に関わらず)
-    const rateLimitKeys = [
-      { key: ipKey, windowMs: RATE_LIMITS.IP.windowMs },
-    ];
-    if (emailKey) {
-      rateLimitKeys.push({ key: emailKey, windowMs: RATE_LIMITS.EMAIL.windowMs });
-    }
-    await recordRateLimitHits(db, rateLimitKeys);
 
     if (!existingCustomer) {
       // 存在しない → 何もしない。ただしレスポンスは同じ。
