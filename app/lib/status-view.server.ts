@@ -47,7 +47,7 @@ export interface CurrentDropInfo {
 export function extractRelevantDropId(state: MemberState): string | null {
   switch (state.kind) {
     case "ACTIVE":
-    case "WON":
+    case "EXPIRED":
     case "APPLIED":
     case "PURCHASED":
       return state.dropId;

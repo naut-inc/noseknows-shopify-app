@@ -110,14 +110,29 @@ describe("determineMemberState", () => {
     expect(state.kind).toBe("ACTIVE");
   });
 
-  it("returns WON when lottery_applies has won status", () => {
+  it("returns EXPIRED when a won apply has no active purchase right", () => {
     const state = determineMemberState({
       ...baseInput,
       lotteryApplies: [
         { drop_id: "gid://shopify/Product/99", applied_at: "", status: "won" },
       ],
     });
-    expect(state).toEqual({ kind: "WON", dropId: "gid://shopify/Product/99" });
+    expect(state).toEqual({ kind: "EXPIRED", dropId: "gid://shopify/Product/99" });
+  });
+
+  it("returns EXPIRED when the purchase right for a won apply has expired", () => {
+    const state = determineMemberState({
+      ...baseInput,
+      purchaseRight: {
+        drop_id: "gid://shopify/Product/99",
+        expires_at: "2026-04-16T12:00:00Z",
+        quota: 1,
+      },
+      lotteryApplies: [
+        { drop_id: "gid://shopify/Product/99", applied_at: "", status: "won" },
+      ],
+    });
+    expect(state).toEqual({ kind: "EXPIRED", dropId: "gid://shopify/Product/99" });
   });
 
   it("returns APPLIED when lottery_applies has pending status", () => {
@@ -130,7 +145,7 @@ describe("determineMemberState", () => {
     expect(state).toEqual({ kind: "APPLIED", dropId: "gid://shopify/Product/50" });
   });
 
-  it("WON takes priority over APPLIED", () => {
+  it("EXPIRED takes priority over APPLIED", () => {
     const state = determineMemberState({
       ...baseInput,
       lotteryApplies: [
@@ -138,7 +153,7 @@ describe("determineMemberState", () => {
         { drop_id: "gid://shopify/Product/2", applied_at: "", status: "won" },
       ],
     });
-    expect(state.kind).toBe("WON");
+    expect(state.kind).toBe("EXPIRED");
   });
 
   it("returns WAITLISTED when only NK_WAITLIST tag", () => {
