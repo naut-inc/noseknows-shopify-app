@@ -9,7 +9,7 @@
  * 2. ACTIVE:     purchase_right.expires_at > now (別Dropのpenaltyより優先)
  * 3. PENALTY:    penalty_until > now
  * 4. PURCHASED:  purchased_drop_ids の最新Drop
- * 5. WON:        lottery_applies[].status = "won"
+ * 5. EXPIRED:    lottery_applies[].status = "won" だが有効な購入権がない
  * 6. APPLIED:    lottery_applies[].status = "pending"
  * 7. WAITLISTED: NK_WAITLIST タグ
  * 8. NONE:       上記いずれも該当しない
@@ -22,7 +22,7 @@ export type MemberState =
   | { kind: "PENALTY"; until: string /* ISO 8601 */ }
   | { kind: "PURCHASED"; dropId: string }
   | { kind: "ACTIVE"; dropId: string; expiresAt: string }
-  | { kind: "WON"; dropId: string }
+  | { kind: "EXPIRED"; dropId: string }
   | { kind: "APPLIED"; dropId: string }
   | { kind: "WAITLISTED" }
   | { kind: "NONE" };
@@ -79,10 +79,11 @@ export function determineMemberState(input: MemberStateInput): MemberState {
     return { kind: "PURCHASED", dropId: latestDropId };
   }
 
-  // 5. WON: 当選したが購入権が失効（24h経過でexpiredに移行する前の状態）
+  // 5. EXPIRED: 当選記録は残っているが、有効な購入権はない。
+  // 購入可能な当選者は上の ACTIVE で返るため、この状態から購入へ誘導しない。
   const wonApply = input.lotteryApplies.find((a) => a.status === "won");
   if (wonApply) {
-    return { kind: "WON", dropId: wonApply.drop_id };
+    return { kind: "EXPIRED", dropId: wonApply.drop_id };
   }
 
   // 6. APPLIED: 応募中
